@@ -1,0 +1,23 @@
+:root{color-scheme:light dark}
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:20px;line-height:1.55;
+       background:#f8fafc;color:#0f172a}
+  @media (prefers-color-scheme:dark){body{background:#0b1220;color:#e2e8f0}
+    .card{background:#111c30!important;border-color:#263650!important}
+    input,select,button{background:#0b1220;color:#e2e8f0;border-color:#3b5173!important}}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{opacity:.75;font-size:13px;margin-bottom:16px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px}
+  .card{background:#fff;border:1px solid #dbe4f0;border-radius:12px;padding:14px}
+  .card h2{font-size:15px;margin:0 0 10px}
+  label{font-size:13px;display:block;margin:8px 0 3px}
+  input[type=text],select{width:100%;box-sizing:border-box;padding:7px;border:1px solid #b6c4d8;border-radius:7px}
+  button{padding:7px 14px;border:1px solid #94a9c4;border-radius:7px;cursor:pointer;margin-top:10px}
+  canvas{width:100%;height:auto;display:block}
+  .bar{display:grid;grid-template-columns:110px 1fr 64px;align-items:center;gap:8px;font-size:13px;margin:6px 0}
+  .track{height:14px;background:rgba(127,150,180,.25);border-radius:7px;overflow:hidden}
+  .fill{height:100%;border-radius:7px}
+  .val{text-align:right;font-variant-numeric:tabular-nums}
+  .note{font-size:12px;opacity:.75}
+  #err{color:#dc2626;font-size:13px;min-height:1.2em}
+
+.mt16{margin-top:16px}

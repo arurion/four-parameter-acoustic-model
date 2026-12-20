@@ -15,12 +15,14 @@
 | ファイル | 内容 |
 |---|---|
 | [`4パラメータ音響モデル.md`](4パラメータ音響モデル.md) | 理論の体系化文書（定義・数式・代表例・既存理論との関係・限界・来歴） |
-| [`index.html`](index.html) | ブラウザで触れるHTML+JS版（単一ファイル、依存なし） |
+| [`index.html`](index.html) / [`style.css`](style.css) / [`app.js`](app.js) | ブラウザで触れるWeb版（HTML/CSS/JS分離、依存なし） |
 | [`calc_4params.py`](calc_4params.py) | Python参照実装（文書の数値はこの出力） |
 
 ## HTML版の使い方
 
-`index.html` をブラウザで開くだけです（サーバー不要）。
+GitHub Pages: https://arurion.github.io/four-parameter-acoustic-model/
+
+ローカルでは `index.html` をブラウザで開くだけです（サーバー不要、`style.css` と `app.js` も同じフォルダに置いてください）。
 
 - 代表例16件（4:5:6、aug、dim7、M7、add9、m7(11)、鐘など）を選ぶか、
   セント列・整数比を直接入力すると、4パラメータがその場で計算されます。
