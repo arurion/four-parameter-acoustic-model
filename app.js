@@ -382,10 +382,12 @@ for(const [key,inst] of Object.entries(INSTRUMENTS)){
 }
 
 sel.onchange=()=>{
-  const [, ,f,inst]=EXAMPLES[sel.value];
+  /* プリセットは音の並びだけを変える。楽器はユーザーの選択を保つ
+     （以前は推奨楽器へ強制的に戻り、サウンドフォント楽器を選んでも
+     プリセット選択で標準・純音へ戻ってしまっていた）。 */
+  const [, ,f]=EXAMPLES[sel.value];
   $("cents").value=toCents(f).join(", ");
   $("ratios").value="";
-  if(instSel.value !== inst){ instSel.value=inst; refreshPresetMetrics(); }
   update();
 };
 $("cents").oninput=update;
@@ -413,8 +415,8 @@ $("ratios").oninput=()=>{
 const SF_BASE = "https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/";
 const SF_PROGRAMS = {
   piano: "acoustic_grand_piano",      /* GM 0  Acoustic Grand Piano */
-  organ: "church_organ",              /* GM 19 Church Organ */
-  strings: "string_ensemble_1",       /* GM 48 String Ensemble 1 */
+  organ: "reed_organ",                /* GM 20 Reed Organ（Church Organは包絡のうなりが大きいため差し替え） */
+  strings: "viola",                   /* GM 41 Viola（合奏弦は群のうなりが大きいため単独弦へ差し替え） */
   flute: "flute",                     /* GM 73 Flute */
   clarinet: "clarinet",               /* GM 71 Clarinet */
   trumpet: "trumpet",                 /* GM 56 Trumpet */
@@ -426,7 +428,7 @@ const SF_NOTE_NAMES = ["C","Db","D","Eb","E","F","Gb","G","Ab","A","Bb","B"];
 let audio=null, master=null, activeVoices=[], playToken=0;
 const sfLoads = new Map();      /* program -> Promise<{noteName: dataURI}> */
 const sfBuffers = new Map();    /* program|note -> Promise<AudioBuffer> */
-const sfStats = new WeakMap();  /* AudioBuffer -> {rms} */
+const sfStats = new WeakMap();  /* AudioBuffer -> {peak, stat} */
 
 function loadSoundfont(program){
   if(sfLoads.has(program)) return sfLoads.get(program);
@@ -461,16 +463,26 @@ function decodeNote(program, noteName, dataUri){
   return p;
 }
 
-function bufferRms(buffer){
+function bufferStats(buffer){
   let st = sfStats.get(buffer);
-  if(st) return st.rms;
+  if(st) return st;
   const ch = buffer.getChannelData(0);
-  const n = Math.min(ch.length, Math.floor(buffer.sampleRate * 1.0));
-  let sum = 0;
-  for(let i=0;i<n;i++) sum += ch[i] * ch[i];
-  const rms = n ? Math.sqrt(sum / n) : 0;
-  sfStats.set(buffer, {rms});
-  return rms;
+  const sr = buffer.sampleRate;
+  let peak = 0;
+  for(let i=0;i<ch.length;i++) peak = Math.max(peak, Math.abs(ch[i]));
+  const winRms = (a,b)=>{
+    const s0 = Math.floor(sr*a), s1 = Math.min(ch.length, Math.floor(sr*b));
+    if(s1 <= s0) return 0;
+    let sum = 0;
+    for(let i=s0;i<s1;i++) sum += ch[i] * ch[i];
+    return Math.sqrt(sum / (s1 - s0));
+  };
+  /* 減衰音は冒頭、持続音は定常部で測り、大きい方を基準にする。
+     冒頭1秒平均だけだと減衰音が過小評価され、音量が楽器で大きくばらついた。 */
+  const stat = Math.max(winRms(0, 0.35), winRms(0.5, 1.5), 1e-4);
+  st = {peak, stat};
+  sfStats.set(buffer, st);
+  return st;
 }
 
 function stopActiveVoices(now){
@@ -488,12 +500,12 @@ function ensureAudio(){
   audio = audio || new (window.AudioContext||window.webkitAudioContext)();
   if(audio.state === "suspended") audio.resume();
   if(!master){
+    /* コンプレッサは使わない。DynamicsCompressorのメイクアップゲインと
+       リリースのポンピングが、音量の揺らぎと楽器間の音量差の原因になる。
+       ピークは音ごとのゲイン設計（最悪ピーク和の上限）で抑える。 */
     master = audio.createGain();
     master.gain.value = 0.9;
-    const comp = audio.createDynamicsCompressor();
-    comp.threshold.value = -9; comp.knee.value = 18;
-    comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.24;
-    master.connect(comp); comp.connect(audio.destination);
+    master.connect(audio.destination);
   }
 }
 
@@ -509,7 +521,9 @@ function playReference(instrument, freqs, t0){
     for(const [ratio, amp] of instrumentPartials(instrument, F_BASE * f))
       parts.push([F_BASE * f * ratio, amp]);
   const power = parts.reduce((s,[,a])=>s+a*a, 0);
-  const gain = power > 0 ? 0.22 / Math.sqrt(power / 2) : 0;
+  const ampSum = parts.reduce((s,[,a])=>s+a, 0);
+  let gain = power > 0 ? 0.10 / Math.sqrt(power / 2) : 0;
+  if(gain * ampSum > 0.55) gain = 0.55 / ampSum;
   for(const [hz, amp] of parts){
     if(hz > audio.sampleRate * 0.48) continue;
     const o = audio.createOscillator();
@@ -551,15 +565,19 @@ async function playSoundfont(instrument, freqs, token){
     const voiceGain = audio.createGain();
     voiceGain.gain.value = 1;
     voiceGain.connect(master);
-    const perNote = 0.20 / Math.sqrt(notes.length);
+    /* 音量設計: 各音の包絡基準（bufferStats.stat）が
+       0.11/sqrt(音数) になるよう合わせ、最悪ピーク和が0.80を
+       超える場合だけ全体を下げる。 */
+    const target = 0.11 / Math.sqrt(notes.length);
+    let gains = buffers.map(b => target / bufferStats(b).stat);
+    const peakSum = gains.reduce((s,g,i)=>s + g * bufferStats(buffers[i]).peak, 0);
+    if(peakSum > 0.80) gains = gains.map(g => g * 0.80 / peakSum);
     notes.forEach((n, i)=>{
       const buffer = buffers[i];
       const src = audio.createBufferSource();
       src.buffer = buffer;
       src.playbackRate.value = n.rate;
-      const rms = bufferRms(buffer);
-      const norm = rms > 1e-4 ? Math.max(0.35, Math.min(3.0, 0.16 / rms)) : 1;
-      const g = perNote * norm;
+      const g = gains[i];
       const og = audio.createGain();
       const dur = buffer.duration / n.rate;
       const fadeStart = Math.max(0.1, Math.min(2.45, dur - 0.55));
@@ -582,16 +600,28 @@ async function playSoundfont(instrument, freqs, token){
   }
 }
 
+/* 同音重複（1:1など）は試聴では1音にまとめる。同一サンプル・同一正弦の
+   同位相重ねは音量が跳ねるだけで、指標側の構成音は変えない。 */
+function uniqueFreqs(freqs){
+  const seen = new Set(), out = [];
+  for(const f of freqs){
+    const key = Math.round(12000 * Math.log2(f));
+    if(!seen.has(key)){ seen.add(key); out.push(f); }
+  }
+  return out;
+}
+
 $("play").onclick=()=>{
   if(!current) return;
   ensureAudio();
   const token = ++playToken;
   $("err").textContent = "";
+  const freqs = uniqueFreqs(current.freqs);
   if(SF_PROGRAMS[current.instrument]){
-    playSoundfont(current.instrument, current.freqs, token);
+    playSoundfont(current.instrument, freqs, token);
   }else{
     stopActiveVoices(audio.currentTime);
-    playReference(current.instrument, current.freqs, audio.currentTime + 0.03);
+    playReference(current.instrument, freqs, audio.currentTime + 0.03);
   }
 };
 
@@ -601,6 +631,8 @@ instSel.addEventListener("change", ()=>{
   if(program) loadSoundfont(program).catch(()=>{});
 });
 
+instSel.value = "piano";  /* 初期状態からサウンドフォントで鳴るようにする */
 refreshPresetMetrics();
 sel.value=10; sel.onchange();  /* 長三和音 4:5:6 */
+loadSoundfont(SF_PROGRAMS[instSel.value]).catch(()=>{});
 }
