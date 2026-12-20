@@ -247,9 +247,37 @@ const EXAMPLES = [
   ["その他・比較", "鐘の部分音 (ハム基準)", [1,2,2.366,3.012,4,5.48,6.72,8.14,10.86], "sine"],
 ];
 
+/* ---- 一般的な和音の安定表: [名前, 整数比] ----
+   ルートポジションの密集配置、構成比は純正比（既存プリセットと同じ）。
+   安定度・選択肢数U・純正度Pは楽器に依存せず、音色度Tと濁り度Rだけが
+   選択中の楽器に追随する。定数は暫定値で聴感較正は未実施。 */
+const COMMON_CHORDS = [
+  ["長三和音 (maj)", [4,5,6]],
+  ["短三和音 (min)", [10,12,15]],
+  ["増三和音 (aug)", [16,20,25]],
+  ["減三和音 (dim)", [45,54,64]],
+  ["sus4", [6,8,9]],
+  ["sus2", [8,9,12]],
+  ["長6 (6)", [12,15,18,20]],
+  ["短6 (m6)", [30,36,45,50]],
+  ["属七 (7、9/5型)", [20,25,30,36]],
+  ["長七 (M7)", [8,10,12,15]],
+  ["短七 (m7)", [10,12,15,18]],
+  ["短長七 (mMaj7)", [40,48,60,75]],
+  ["半減七 (m7♭5)", [45,54,64,81]],
+  ["減七 (dim7)", [30,35,42,50]],
+  ["増七 (aug7)", [80,100,125,144]],
+  ["add9", [8,9,10,12]],
+  ["長9 (M9)", [8,9,10,12,15]],
+  ["短9 (m9)", [20,24,30,36,45]],
+  ["属9 (9)", [40,45,50,60,72]],
+  ["6/9", [24,27,30,36,40]],
+  ["完全五度（パワーコード）", [2,3]],
+];
+
 /* Node での検証用（ブラウザでは使わない） */
 if(typeof module !== "undefined" && module.exports){
-  module.exports = {INSTRUMENTS, EXAMPLES, metrics, fromRatios, inharmonicity, instrumentPartials, partialTau};
+  module.exports = {INSTRUMENTS, EXAMPLES, COMMON_CHORDS, metrics, fromRatios, inharmonicity, instrumentPartials, partialTau};
 }
 
 /* ---- 色: 色相=安定度(0赤/35橙/58シアン/80青/100紫)、彩度=R_logで脱彩度 ---- */
@@ -347,6 +375,26 @@ function refreshPresetMetrics(){
   presetMetrics = EXAMPLES.map(([, , f]) => metrics(f, inst));
 }
 
+/* 一般的な和音の安定表。安定度の高い順（同点は選択肢数Uの小さい順、
+   さらに純正度Pの高い順）。音色度Tと濁り度Rは選択中の楽器に追随する。
+   行をクリックするとその和音を入力へ読み込む。 */
+function renderStabilityTable(){
+  const inst = $("instrument").value;
+  const rows = COMMON_CHORDS.map(([name, ratios], i) => ({
+    i, name, ratios, m: metrics(fromRatios(ratios), inst),
+  })).sort((a,b) =>
+    b.m.stability - a.m.stability || a.m.u - b.m.u || b.m.p - a.m.p);
+  $("stability-body").innerHTML = rows.map(({i, name, ratios, m}, rank) =>
+    `<tr data-index="${i}" title="クリックで入力へ読み込む">`+
+    `<td class="num">${rank+1}</td><td>${name}</td>`+
+    `<td class="num">${ratios.join(":")}</td>`+
+    `<td class="num"><span class="dot" style="background:${pointColor(m.stability,m.rLog)}"></span>${m.stability}</td>`+
+    `<td class="num">${m.u.toFixed(2)}</td>`+
+    `<td class="num">${m.p}</td><td class="num">${m.t}</td>`+
+    `<td class="num">${m.rLog.toFixed(2)}</td></tr>`).join("");
+  $("stability-inst").textContent = INSTRUMENTS[inst].name;
+}
+
 function update(){
   const err=$("err"); err.textContent="";
   let cents;
@@ -391,7 +439,16 @@ sel.onchange=()=>{
   update();
 };
 $("cents").oninput=update;
-instSel.onchange=()=>{ refreshPresetMetrics(); update(); };
+instSel.onchange=()=>{ refreshPresetMetrics(); renderStabilityTable(); update(); };
+$("stability-body").addEventListener("click", e=>{
+  const tr = e.target.closest("tr[data-index]");
+  if(!tr) return;
+  const [, ratios] = COMMON_CHORDS[Number(tr.dataset.index)];
+  $("cents").value = toCents(fromRatios(ratios)).join(", ");
+  $("ratios").value = ratios.join(",");
+  sel.selectedIndex = -1;
+  update();
+});
 $("ratios").oninput=()=>{
   const r=$("ratios").value.split(/[,\s:]+/).filter(s=>s!=="").map(Number);
   if(r.length>=2 && r.every(x=>x>0)){
@@ -633,6 +690,7 @@ instSel.addEventListener("change", ()=>{
 
 instSel.value = "piano";  /* 初期状態からサウンドフォントで鳴るようにする */
 refreshPresetMetrics();
+renderStabilityTable();
 sel.value=10; sel.onchange();  /* 長三和音 4:5:6 */
 loadSoundfont(SF_PROGRAMS[instSel.value]).catch(()=>{});
 }

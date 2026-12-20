@@ -21,3 +21,10 @@
   #err{color:#dc2626;font-size:13px;min-height:1.2em}
 
 .mt16{margin-top:16px}
+  .table-wrap{overflow-x:auto}
+  table.stability{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+  table.stability th,table.stability td{padding:5px 8px;border-bottom:1px solid rgba(127,150,180,.3);text-align:left;white-space:nowrap}
+  table.stability th.num,table.stability td.num{text-align:right}
+  table.stability tbody tr{cursor:pointer}
+  table.stability tbody tr:hover{background:rgba(127,150,180,.15)}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
