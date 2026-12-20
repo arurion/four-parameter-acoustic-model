@@ -3,9 +3,9 @@ const F_BASE = 261.63;
 
 /* ---- 楽器モデル（励振 → 共振 → 放射） ----
    Python参照実装 calc_4params.py と同一の定義・計算式。
-   指標計算（instrumentPartials）と試聴は同じ INSTRUMENTS の物理パラメータを
-   共有し、試聴側だけが時間発展（モードごとの減衰・立ち上がり・励振ノイズ）
-   を持つ。ビブラート・残響・ステレオ配置・リミッター等の装飾は入れない。
+   指標計算（instrumentPartials）専用の物理モデル。試聴は実サンプルの
+   サウンドフォント（FluidR3_GM）へ切り替えたため、指標の部分音列と
+   試聴音の実スペクトルは一致しない近似である。
 
    注意:
    - パラメータは典型的な物理オーダーの近似であり、実測値ではない。
@@ -397,230 +397,209 @@ $("ratios").oninput=()=>{
   }
 };
 
-/* ---- 試聴エンジン（物理モデル、指標計算には影響しない） ----
-   ゲイン設計（リミッターなし）:
-   - TARGET_RMS = 0.14 (-17.1 dBFS)
-   - PEAK_CEILING = 0.80 (-1.9 dBFS)
-   - 全モードが同位相で重なる最悪ピーク（過渡倍率＋ノイズピーク込み）を
-     PEAK_CEILING 以下に制限するため、16音入力でも 1.0 を超えない。
-   - 再生を重ねたら前のボイスを 8ms 時定数でフェードアウトし、新ボイスは
-     25ms 後に開始する（旧ボイス残量 <= exp(-25/8) ≈ 0.044）。
-   AudioParam スケジューリング:
-   - setValueCurveAtTime の連続分割は浮動小数点誤差で例外→無音化する
-     恐れがあるため廃止し、setValueAtTime / linearRampToValueAtTime /
-     setTargetAtTime に統一した。 */
-const TARGET_RMS = 0.14;
-const PEAK_CEILING = 0.80;
-let audio=null, master=null, activeVoices=[];
-const noiseCache = new Map();
+/* ---- 試聴エンジン（サウンドフォント、指標計算には影響しない） ----
+   物理モデル合成の試聴は「音が不自然」という評価を受けて廃止し、
+   FluidR3_GM サウンドフォントの実サンプルへ切り替えた。
+   - 音源: FluidR3_GM（Frank Wen、原典MIT）を楽器ごとに音高別MP3へ
+     レンダリングした gleitz/midi-js-soundfonts 配布（CC BY 3.0）。
+     https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/
+   - 選択した楽器のファイル（約1.7–3.0MB、88音）だけを初回に読み込み、
+     ブラウザキャッシュに任せる。必要な音だけデコードする。
+   - 純正比・微分音は最寄りの半音サンプルを playbackRate で
+     正確な周波数へ寄せて鳴らす（最大で半音の半分のピッチシフト）。
+   - 標準（1–3倍音）と純音は参照用のため従来どおり正弦合成。
+   - 4パラメータ指標は従来の物理モデル部分音列のまま（§5.1）。
+     試聴サンプルの実スペクトルとは一致しない近似である。 */
+const SF_BASE = "https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/";
+const SF_PROGRAMS = {
+  piano: "acoustic_grand_piano",      /* GM 0  Acoustic Grand Piano */
+  organ: "church_organ",              /* GM 19 Church Organ */
+  strings: "string_ensemble_1",       /* GM 48 String Ensemble 1 */
+  flute: "flute",                     /* GM 73 Flute */
+  clarinet: "clarinet",               /* GM 71 Clarinet */
+  trumpet: "trumpet",                 /* GM 56 Trumpet */
+  guitar: "acoustic_guitar_nylon",    /* GM 24 Acoustic Guitar (nylon) */
+  marimba: "marimba",                 /* GM 12 Marimba */
+  bell: "tubular_bells",              /* GM 14 Tubular Bells */
+};
+const SF_NOTE_NAMES = ["C","Db","D","Eb","E","F","Gb","G","Ab","A","Bb","B"];
+let audio=null, master=null, activeVoices=[], playToken=0;
+const sfLoads = new Map();      /* program -> Promise<{noteName: dataURI}> */
+const sfBuffers = new Map();    /* program|note -> Promise<AudioBuffer> */
+const sfStats = new WeakMap();  /* AudioBuffer -> {rms} */
+
+function loadSoundfont(program){
+  if(sfLoads.has(program)) return sfLoads.get(program);
+  const p = new Promise((resolve, reject)=>{
+    const done = () => {
+      const data = window.MIDI && MIDI.Soundfont && MIDI.Soundfont[program];
+      if(data) resolve(data);
+      else reject(new Error("soundfont data missing: " + program));
+    };
+    if(window.MIDI && MIDI.Soundfont && MIDI.Soundfont[program]){ done(); return; }
+    const s = document.createElement("script");
+    s.src = SF_BASE + program + "-mp3.js";
+    s.onload = done;
+    s.onerror = ()=>{ sfLoads.delete(program); reject(new Error("soundfont load failed: " + program)); };
+    document.head.appendChild(s);
+  });
+  sfLoads.set(program, p);
+  return p;
+}
+
+function decodeNote(program, noteName, dataUri){
+  const key = program + "|" + noteName;
+  if(sfBuffers.has(key)) return sfBuffers.get(key);
+  const p = (async ()=>{
+    const b64 = dataUri.slice(dataUri.indexOf(",") + 1);
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+    return await audio.decodeAudioData(bytes.buffer);
+  })();
+  sfBuffers.set(key, p);
+  return p;
+}
+
+function bufferRms(buffer){
+  let st = sfStats.get(buffer);
+  if(st) return st.rms;
+  const ch = buffer.getChannelData(0);
+  const n = Math.min(ch.length, Math.floor(buffer.sampleRate * 1.0));
+  let sum = 0;
+  for(let i=0;i<n;i++) sum += ch[i] * ch[i];
+  const rms = n ? Math.sqrt(sum / n) : 0;
+  sfStats.set(buffer, {rms});
+  return rms;
+}
 
 function stopActiveVoices(now){
   for(const v of activeVoices){
     try{
       v.gain.gain.cancelScheduledValues(now);
-      v.gain.gain.setTargetAtTime(0, now, 0.008);
-      for(const n of v.nodes){
-        try{ n.stop(now + 0.045); }catch(e){}
-      }
+      v.gain.gain.setTargetAtTime(0, now, 0.012);
+      for(const n of v.nodes){ try{ n.stop(now + 0.06); }catch(e){} }
     }catch(e){}
   }
   activeVoices = [];
 }
 
-function scheduleModeEnvelope(param, inst, hz, ratio, t0, dur, peakAmp){
-  const safeAmp = Number.isFinite(peakAmp) ? Math.max(0, peakAmp) : 0;
-  if(safeAmp <= 0) return;
-  const tau = partialTau(inst, hz);
-  const atk = Math.max(0.001, inst.attack || 0.01);
-  param.setValueAtTime(0, t0);
-  if(tau != null){
-    /* 減衰音: 短いアタックの後、モードごとの時定数 tau(f) で減衰 */
-    const fade = Math.min(0.2, dur * 0.08);
-    const tAtk = t0 + Math.min(atk, dur * 0.25);
-    const w = inst.doubleDecay ?? 0;
-    const tauEff = Math.max(0.04, tau * (1 - 0.55 * w));
-    param.linearRampToValueAtTime(safeAmp, tAtk);
-    param.setTargetAtTime(0, tAtk, tauEff);
-    const tFade = Math.max(tAtk + 0.002, t0 + dur - fade);
-    param.setTargetAtTime(0, tFade, Math.max(0.01, fade / 4));
-  }else{
-    /* 持続音: 共振の蓄積時間を反映した立ち上がり。
-       トランペット等は高次モードの過渡倍率（ブラスiness）を加味。 */
-    const rel = Math.max(0.02, inst.release || 0.15);
-    const tauBuild = Math.min(dur * 0.3, atk * (0.7 + 0.5 / Math.sqrt(Math.max(0.5, ratio))));
-    const brass = inst.brassK
-      ? inst.brassK * Math.min(1, Math.max(0, ratio - 1) * 0.25) : 0;
-    const tPeak = t0 + Math.max(0.002, tauBuild);
-    param.linearRampToValueAtTime(safeAmp * (1 + brass), tPeak);
-    if(brass > 0){
-      param.setTargetAtTime(safeAmp, tPeak, 0.065);
-    }
-    const tRel = Math.max(tPeak + 0.002, t0 + dur - rel);
-    param.setTargetAtTime(0, tRel, Math.max(0.01, rel / 4));
-  }
-}
-
-/* RBJ biquad 係数（帯域通過／ピーキング）。励振ノイズ波形の整形用。 */
-function biquadCoeffs(type, fc, q, gainDb, fs){
-  const safeFc = Math.max(20, Math.min(fs * 0.45, fc));
-  const safeQ = Math.max(0.1, q);
-  const w0 = 2*Math.PI*safeFc/fs, alpha = Math.sin(w0)/(2*safeQ), cos = Math.cos(w0);
-  let b0,b1,b2;
-  if(type === "bandpass"){ b0 = alpha; b1 = 0; b2 = -alpha; }
-  else{
-    const A = Math.pow(10, gainDb/40);
-    b0 = 1 + alpha*A; b1 = -2*cos; b2 = 1 - alpha*A;
-  }
-  const a0 = 1 + alpha, a1 = -2*cos, a2 = 1 - alpha;
-  return [b0/a0, b1/a0, b2/a0, a1/a0, a2/a0];
-}
-
-/* 励振ノイズ波形: 白色ノイズを励振帯域＋共振体ピーキングで整形し、
-   ピーク=1に正規化したループ波形を返す（キャッシュ付き）。 */
-function excitationNoiseBuffer(inst, meanF0){
-  const nz = inst.noise;
-  const center = nz.centerHz || nz.centerRatio * meanF0;
-  const key = [inst.name, Math.round(center), audio.sampleRate].join("|");
-  if(noiseCache.has(key)) return noiseCache.get(key);
-  const fs = audio.sampleRate, len = fs * 2;
-  let data = new Float64Array(len);
-  let seed = 22222;
-  for(let i=0;i<len;i++){
-    seed = (seed * 1103515245 + 12345) % 2147483648;
-    data[i] = seed / 1073741824 - 1;
-  }
-  const filters = [biquadCoeffs("bandpass", center, nz.q, 0, fs)];
-  for(const [fc0, q, gain, track] of inst.body || []){
-    const fc = track ? fc0 * meanF0 : fc0;
-    if(fc > 40 && fc < fs * 0.45)
-      filters.push(biquadCoeffs("peaking", fc, q, 20 * Math.log10(1 + gain), fs));
-  }
-  for(const [b0,b1,b2,a1,a2] of filters){
-    const out = new Float64Array(len);
-    let x1=0,x2=0,y1=0,y2=0;
-    for(let pass=0; pass<2; pass++){
-      for(let i=0;i<len;i++){
-        const x = data[i];
-        const y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2;
-        if(pass === 1) out[i] = Number.isFinite(y) ? y : 0;
-        x2=x1; x1=x; y2=y1; y1=y;
-      }
-    }
-    data = out;
-  }
-  let peak = 0;
-  for(let i=0;i<len;i++) peak = Math.max(peak, Math.abs(data[i]));
-  const invPeak = peak > 1e-9 ? 1 / peak : 0;
-  const buffer = audio.createBuffer(1, len, fs);
-  const ch = buffer.getChannelData(0);
-  for(let i=0;i<len;i++) ch[i] = data[i] * invPeak;
-  noiseCache.set(key, buffer);
-  return buffer;
-}
-
-$("play").onclick=()=>{
-  if(!current) return;
+function ensureAudio(){
   audio = audio || new (window.AudioContext||window.webkitAudioContext)();
   if(audio.state === "suspended") audio.resume();
   if(!master){
     master = audio.createGain();
-    master.gain.value = 1;
-    master.connect(audio.destination);
+    master.gain.value = 0.9;
+    const comp = audio.createDynamicsCompressor();
+    comp.threshold.value = -9; comp.knee.value = 18;
+    comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.24;
+    master.connect(comp); comp.connect(audio.destination);
   }
-  const now = audio.currentTime;
-  stopActiveVoices(now);
-  const inst = INSTRUMENTS[current.instrument];
-  const dur = inst.dur ?? (inst.attack + 2.2 + (inst.release || 0.15));
-  const t0 = now + 0.025;
-  const nyquist = audio.sampleRate * 0.48;
+}
+
+/* 標準・純音（参照用）だけ従来の正弦合成で鳴らす */
+function playReference(instrument, freqs, t0){
   const nodes = [];
   const voiceGain = audio.createGain();
   voiceGain.gain.value = 1;
   voiceGain.connect(master);
-
-  /* モード列（指標と同じ物理パラメータから導出） */
-  const list = [];
-  for(const f of current.freqs){
-    const f0 = F_BASE * f;
-    for(const [ratio, amp] of instrumentPartials(current.instrument, f0)){
-      const hz = f0 * ratio;
-      if(!Number.isFinite(hz) || hz < 20 || hz > nyquist) continue;
-      if(!Number.isFinite(amp) || Math.abs(amp) < 1e-6) continue;
-      if(inst.doubletCents){
-        for(const s of [-1,1])
-          list.push({hz, ratio, amp:amp/Math.SQRT2, detune:s*inst.doubletCents/2});
-      }else if(inst.doubletBeatHz){
-        list.push({hz, ratio, amp:amp/Math.SQRT2, detune:0});
-        const hz2 = hz + inst.doubletBeatHz;
-        if(hz2 < nyquist) list.push({hz:hz2, ratio, amp:amp/Math.SQRT2, detune:0});
-      }else{
-        list.push({hz, ratio, amp, detune:0});
-      }
-    }
-  }
-  if(list.length === 0) return;
-
-  const totalPower = list.reduce((s,p)=>s+p.amp*p.amp, 0);
-  const rmsPerGain = Math.sqrt(totalPower / 2);
-  let peakPerGain = 0;
-  for(const p of list){
-    const brass = (inst.tau0 == null && inst.brassK)
-      ? inst.brassK * Math.min(1, Math.max(0, p.ratio - 1) * 0.25) : 0;
-    peakPerGain += Math.abs(p.amp) * (1 + brass);
-  }
-  const noisePeakRatio = inst.noise ? Math.pow(10, inst.noise.peakDb / 20) : 0;
-  peakPerGain += noisePeakRatio * rmsPerGain;
-  if(rmsPerGain <= 0 || peakPerGain <= 0) return;
-
-  const gain = Math.min(TARGET_RMS / rmsPerGain, PEAK_CEILING / peakPerGain);
-  const toneRms = gain * rmsPerGain;
-
-  for(const p of list){
+  const dur = 2.4;
+  const parts = [];
+  for(const f of freqs)
+    for(const [ratio, amp] of instrumentPartials(instrument, F_BASE * f))
+      parts.push([F_BASE * f * ratio, amp]);
+  const power = parts.reduce((s,[,a])=>s+a*a, 0);
+  const gain = power > 0 ? 0.22 / Math.sqrt(power / 2) : 0;
+  for(const [hz, amp] of parts){
+    if(hz > audio.sampleRate * 0.48) continue;
     const o = audio.createOscillator();
-    o.type = "sine";
-    o.frequency.value = p.hz;
-    o.detune.value = p.detune;
+    o.type = "sine"; o.frequency.value = hz;
     const og = audio.createGain();
-    og.gain.value = 0; /* 包絡開始前（初期変位位相で先行開始する分）に初期値1が漏れないように */
-    scheduleModeEnvelope(og.gain, inst, p.hz, p.ratio, t0, dur, gain * p.amp);
+    og.gain.setValueAtTime(0, t0);
+    og.gain.linearRampToValueAtTime(gain * amp, t0 + 0.015);
+    og.gain.setValueAtTime(gain * amp, t0 + dur - 0.25);
+    og.gain.linearRampToValueAtTime(0, t0 + dur);
     o.connect(og); og.connect(voiceGain);
-    const phase = inst.phase === "displacement" ? Math.PI / 2 : 0;
-    o.start(Math.max(now, t0 - phase / (2 * Math.PI * p.hz)));
-    o.stop(t0 + dur + 0.08);
+    o.start(t0); o.stop(t0 + dur + 0.05);
     nodes.push(o);
   }
-
-  /* 励振ノイズ（共振体経由・ピーク正規化済み波形） */
-  if(inst.noise){
-    const nz = inst.noise;
-    const meanF0 = Math.exp(current.freqs.reduce(
-      (s,f)=>s+Math.log(F_BASE*f), 0) / current.freqs.length);
-    const src = audio.createBufferSource();
-    src.buffer = excitationNoiseBuffer(inst, meanF0);
-    src.loop = true;
-    const ng = audio.createGain();
-    ng.gain.value = 0;
-    const nPeak = Math.max(0, toneRms * noisePeakRatio);
-    ng.gain.setValueAtTime(0, t0);
-    if(nz.mode === "attack"){
-      const tAtk = t0 + 0.003;
-      ng.gain.linearRampToValueAtTime(nPeak, tAtk);
-      ng.gain.setTargetAtTime(0, tAtk, Math.max(0.008, nz.decay));
-    }else{
-      const rel = Math.max(0.02, inst.release || 0.15);
-      const tAtk = t0 + Math.max(0.005, (inst.attack || 0.02) * 1.3);
-      ng.gain.linearRampToValueAtTime(nPeak, tAtk);
-      const tRel = Math.max(tAtk + 0.002, t0 + dur - rel);
-      ng.gain.setTargetAtTime(0, tRel, Math.max(0.01, rel / 4));
-    }
-    src.connect(ng); ng.connect(voiceGain);
-    src.start(t0);
-    const nDur = nz.mode === "attack" ? Math.min(dur, nz.decay * 8) : dur;
-    src.stop(t0 + nDur + 0.08);
-    nodes.push(src);
-  }
   activeVoices.push({gain:voiceGain, nodes});
+}
+
+async function playSoundfont(instrument, freqs, token){
+  const program = SF_PROGRAMS[instrument];
+  const btn = $("play");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "サウンドフォント読み込み中…";
+  try{
+    const data = await loadSoundfont(program);
+    if(token !== playToken) return;
+    const notes = freqs.map(f=>{
+      const midiFloat = 69 + 12 * Math.log2((F_BASE * f) / 440);
+      const midi = Math.max(21, Math.min(108, Math.round(midiFloat)));
+      const name = SF_NOTE_NAMES[midi % 12] + (Math.floor(midi / 12) - 1);
+      return {name, rate: Math.pow(2, (midiFloat - midi) / 12)};
+    });
+    const buffers = await Promise.all(
+      notes.map(n => decodeNote(program, n.name, data[n.name])));
+    if(token !== playToken) return;
+    const now = audio.currentTime;
+    stopActiveVoices(now);
+    const t0 = now + 0.03;
+    const nodes = [];
+    const voiceGain = audio.createGain();
+    voiceGain.gain.value = 1;
+    voiceGain.connect(master);
+    const perNote = 0.20 / Math.sqrt(notes.length);
+    notes.forEach((n, i)=>{
+      const buffer = buffers[i];
+      const src = audio.createBufferSource();
+      src.buffer = buffer;
+      src.playbackRate.value = n.rate;
+      const rms = bufferRms(buffer);
+      const norm = rms > 1e-4 ? Math.max(0.35, Math.min(3.0, 0.16 / rms)) : 1;
+      const g = perNote * norm;
+      const og = audio.createGain();
+      const dur = buffer.duration / n.rate;
+      const fadeStart = Math.max(0.1, Math.min(2.45, dur - 0.55));
+      const fadeEnd = Math.max(fadeStart + 0.05, Math.min(2.95, dur - 0.03));
+      og.gain.setValueAtTime(g, t0);
+      og.gain.setValueAtTime(g, t0 + fadeStart);
+      og.gain.linearRampToValueAtTime(0, t0 + fadeEnd);
+      src.connect(og); og.connect(voiceGain);
+      src.start(t0);
+      src.stop(t0 + fadeEnd + 0.05);
+      nodes.push(src);
+    });
+    activeVoices.push({gain:voiceGain, nodes});
+  }catch(e){
+    if(token === playToken)
+      $("err").textContent =
+        "サウンドフォントを読み込めませんでした（ネットワーク接続が必要です）。";
+  }finally{
+    if(token === playToken){ btn.disabled = false; btn.textContent = label; }
+  }
+}
+
+$("play").onclick=()=>{
+  if(!current) return;
+  ensureAudio();
+  const token = ++playToken;
+  $("err").textContent = "";
+  if(SF_PROGRAMS[current.instrument]){
+    playSoundfont(current.instrument, current.freqs, token);
+  }else{
+    stopActiveVoices(audio.currentTime);
+    playReference(current.instrument, current.freqs, audio.currentTime + 0.03);
+  }
 };
+
+/* 楽器を選んだ時点で先読みしておく（初回再生の待ちを減らす） */
+instSel.addEventListener("change", ()=>{
+  const program = SF_PROGRAMS[instSel.value];
+  if(program) loadSoundfont(program).catch(()=>{});
+});
 
 refreshPresetMetrics();
 sel.value=10; sel.onchange();  /* 長三和音 4:5:6 */

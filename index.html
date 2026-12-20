@@ -16,7 +16,7 @@
     <h2>入力</h2>
     <label for="preset">和音プリセット（11-limitまで）</label>
     <select id="preset"></select>
-    <label for="instrument">楽器の音色（励振→共振→放射の物理モデル近似）</label>
+    <label for="instrument">楽器の音色（試聴はFluidR3_GMサウンドフォント、指標は物理モデル近似）</label>
     <select id="instrument"></select>
     <label for="cents">セント列（最低音=0、カンマ区切り）</label>
     <input type="text" id="cents">
@@ -25,9 +25,14 @@
     <div id="err"></div>
     <button id="play">▶ 鳴らす（基準261.63Hz）</button>
     <p class="note">ボイシング（実際の配置）を入力とするため、m7(add4) と m7(11) のような
-    音名が同じで配置だけ違う響きも区別できます。楽器を変えると励振・共振・放射の
-    物理モデルから計算される部分音が変わり、濁り度Rと音色度T（非整数倍音の楽器）と
-    試聴のモード列・減衰・励振ノイズに反映されます。</p>
+    音名が同じで配置だけ違う響きも区別できます。楽器を変えると、指標側は
+    励振・共振・放射の物理モデルから計算される部分音が変わり、濁り度Rと
+    音色度T（非整数倍音の楽器）に反映されます。試聴はFluidR3_GM
+    サウンドフォントの実サンプルで、選択した楽器のデータ（約2–3MB）を
+    初回だけ読み込みます。純正比・微分音は最寄りの半音サンプルを
+    ピッチシフトして正確な周波数で鳴らします。</p>
+    <p class="note">試聴音源: FluidR3_GM SoundFont by Frank Wen（原典MIT）、
+    音高別MP3配布 gleitz/midi-js-soundfonts（CC BY 3.0）。</p>
     <h2 class="mt16">4パラメータ</h2>
     <div id="bars"></div>
   </section>
