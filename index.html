@@ -16,7 +16,7 @@
     <h2>入力</h2>
     <label for="preset">和音プリセット（11-limitまで）</label>
     <select id="preset"></select>
-    <label for="instrument">楽器の音色（ソース・フィルター近似）</label>
+    <label for="instrument">楽器の音色（励振→共振→放射の物理モデル近似）</label>
     <select id="instrument"></select>
     <label for="cents">セント列（最低音=0、カンマ区切り）</label>
     <input type="text" id="cents">
@@ -25,9 +25,9 @@
     <div id="err"></div>
     <button id="play">▶ 鳴らす（基準261.63Hz）</button>
     <p class="note">ボイシング（実際の配置）を入力とするため、m7(add4) と m7(11) のような
-    音名が同じで配置だけ違う響きも区別できます。楽器を変えると音源とフィルター（胴・管体・ベルの共振や放射特性）から
-    計算される部分音が変わり、濁り度Rと音色度T（非整数倍音の楽器）と
-    試聴の波形・減衰・ノイズ成分に反映されます。</p>
+    音名が同じで配置だけ違う響きも区別できます。楽器を変えると励振・共振・放射の
+    物理モデルから計算される部分音が変わり、濁り度Rと音色度T（非整数倍音の楽器）と
+    試聴のモード列・減衰・励振ノイズに反映されます。</p>
     <h2 class="mt16">4パラメータ</h2>
     <div id="bars"></div>
   </section>

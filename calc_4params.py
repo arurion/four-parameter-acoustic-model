@@ -3,10 +3,10 @@
 
 会話ログ最終版SVG (JavaScript) の計算式をそのまま Python へ移したものに、
 楽器の音色と 11-limit までの和音プリセットを追加した版。
-楽器は固定の振幅表ではなく、ソース・フィルター・モデル
-（音源スペクトル S × フィルター伝達 H）から部分音を計算する。
+楽器は固定の振幅表ではなく、励振 → 共振 → 放射の物理モデル
+（Gemini Helium の案を選別して取り込んだもの）から部分音を計算する。
 定数はすべて暫定値であり、聴感実験による較正は未実施。
-楽器パラメータは典型的な物理特性の近似であり、実測値ではない。
+楽器パラメータは典型的な物理オーダーの近似であり、実測値ではない。
 使い方: python3 calc_4params.py
 """
 import math
@@ -14,136 +14,137 @@ import math
 F_BASE = 261.63  # 粗さ計算の基準周波数 (Hz)
 
 # ---------------------------------------------------------------------------
-# 楽器モデル（ソース・フィルター）
+# 楽器モデル（励振 → 共振 → 放射）
 #
 # 部分音の振幅を固定表で持たず、物理パラメータから計算する。
+# 指標計算と試聴（app.js）は同じパラメータを共有し、試聴側だけが
+# 時間発展（モードごとの減衰・立ち上がり・励振ノイズ）を持つ。
 #
-#   a_n = S(n) * H(f_n)
+#   a_n = E(n, f_n) * R(f_n, f0) * H_rad(f_n)   （総パワー正規化）
 #
-# S = 音源スペクトル:
-#   alpha      … スペクトル傾斜 a ~ n^-alpha
-#                （のこぎり波状の音源は alpha=1、撥弦の三角波状は alpha=2）
-#   even       … 偶数倍音の抑制係数（閉管のクラリネット等）
-#   comb_beta  … 励振位置（弦長比）。節に当たる倍音が消える
-#                |sin(pi*n*beta)|（ピアノの打弦位置・ギターの撥弦位置）
-#   inharmonic_B … 弦の剛性による非調和性 f_n = n*f0*sqrt(1 + B*n^2)
-#   modes      … 非整数の固有モード比（マリンバの棒・鐘）。この場合の音源は
-#                打撃の励振で、振幅は ratio^-alpha * 打撃の低域通過で決まる
-# H = フィルター伝達（絶対周波数 f [Hz] の関数）:
-#   formants   … 共振ピーク [周波数Hz, 利得, 幅(オクターブ), 追随フラグ]
-#                追随=1 は共振が音高に追随するもの（マリンバの共鳴管）。
-#                それ以外は胴・管体・ベル等の固定共振で、音高によらない
-#   lowpass    … [遮断周波数Hz, 次数] ハンマー・フェルト、放射の上限等
-#   highpass   … [遮断周波数Hz, 次数] ベル放射の効率（低音ほど放射されにくい）
-# env = 時間特性（試聴用。指標計算は発音直後のスペクトルを使う）:
-#   attack     … 立ち上がり [秒]
-#   tau0       … 減衰の時定数 [秒]。None なら持続音
-#   tau_ref, tau_gamma … 部分音ごとの減衰 tau(f) = tau0/(1+(f/tau_ref)^gamma)
-#                高い部分音ほど速く減衰する（打弦・撥弦・打撃に共通）
-#   release    … 持続音の切り際 [秒]
-# noise = ノイズ成分（試聴用のみ。指標計算には入れない）:
-#   [レベル, 中心周波数Hz, Q, "attack"|"sustain"]
-#                息・弓・打撃のノイズ。attack は発音直後だけ鳴る
+# E = 励振スペクトル:
+#   alpha      … 音源の傾斜 n^-alpha（のこぎり波状は1、撥弦は2寄り）
+#   even       … 偶数倍音の抑制係数（円筒閉管のクラリネット）
+#   beta       … 励振位置（弦長比）。節に当たる倍音が消える
+#                |sin(pi*n*beta)|（打弦位置・撥弦位置）
+#   inharmB    … 弦の剛性による非調和性 f_n = n*f0*sqrt(1 + B*n^2)
+#   fcEx [Hz]  … 励振の低域通過（ハンマーフェルト・マレット・唇・
+#                ジェットの接触／応答時間）。1/sqrt(1+(f/fcEx)^4)
+#   modes      … 非整数の固有モード比（マリンバの棒・鐘）。この場合は
+#                n の代わりに比で励振スペクトルを評価する
+# R = 共振体伝達（絶対周波数 f [Hz] の関数）:
+#   body       … 胴・管体・響板・共鳴管の2次共振器の並列和
+#                [中心Hz, Q, ピーク利得, 音高追随フラグ]。
+#                各項はピークで利得 g になるよう正規化した帯域通過応答
+#                g*(u/Q)/sqrt((1-u^2)^2 + (u/Q)^2), u=f/fc。
+#                追随=1 は共振が音高に追随するもの（マリンバの共鳴管）
+# H_rad = 放射効率:
+#   radHp [Hz] … 高域通過 1/sqrt(1+(radHp/f)^4)
+#                （ベル・鐘は低音ほど放射されにくい）
+# 時間特性（試聴用。指標は発音直後のスペクトルを使う）:
+#   tau0 [s]   … 支持部・放射による基準減衰時定数。None なら持続音
+#   lossEta    … 材料の内部損失係数。tau(f) = 1/(1/tau0 + pi*lossEta*f)
+#   attack     … 励振の接触／自励発振の立ち上がり [s]
+#   doubleDecay… 複弦・胴結合・モード二重化による二重減衰の配分
+#   doubletCents / doubletBeatHz … 複弦デチューン／モード二重化のうなり
+#   brassK     … トランペット発音時の高次倍音の過渡倍率
+#   phase      … 撥弦は初期変位（余弦位相）、打弦・打撃は速度励振
+#   noise      … 励振ノイズ（試聴のみ）。息・弓・リード・打撃の乱流／
+#                摩擦を共振体フィルタ経由で加える。peakDb はトーンRMSに
+#                対するピーク比。指標計算には入れない
 #
-# パラメータは各楽器の典型的な物理特性を置いた近似で、実測値ではない。
+# パラメータは典型的な物理オーダーの近似で、実測値ではない。
 # 楽器間・音高間では総パワーを標準に揃えて正規化する（放射効率の差は
 # 意図的に消し、スペクトルの形だけを比較する）。
 # ---------------------------------------------------------------------------
 INSTRUMENTS = {
     "standard": dict(name="標準（1–3倍音）", kind="reference",
         partials=[(1, 1), (2, 1 / 2), (3, 1 / 3)],
-        env=dict(attack=0.03, tau0=None, release=0.3), noise=None,
+        tau0=None, attack=0.015, release=0.15, noise=None,
         source="参照用（物理楽器ではない）", filter_="なし"),
     "sine": dict(name="純音（サイン波）", kind="reference",
         partials=[(1, 1)],
-        env=dict(attack=0.03, tau0=None, release=0.3), noise=None,
+        tau0=None, attack=0.015, release=0.15, noise=None,
         source="単一正弦波", filter_="なし"),
     "piano": dict(name="ピアノ", kind="harmonic",
-        alpha=0.85, comb_beta=1 / 8, inharmonic_B=0.0004, max_n=14,
-        formants=[[250, 0.8, 0.7, 0], [1200, 0.3, 0.8, 0]],
-        lowpass=[3000, 2],
-        env=dict(attack=0.004, tau0=2.4, tau_ref=900, tau_gamma=1.0, dur=4.5),
-        noise=[0.04, 400, 0.8, "attack"],
-        source="打弦。打弦位置1/8の櫛形特性と弦の非調和性",
-        filter_="響板の共振＋ハンマーフェルトの低域通過"),
+        alpha=0.9, beta=0.125, inharmB=0.0004, even=1, max_n=14, fcEx=2800,
+        body=[[220, 2.5, 0.6, 0], [1100, 2.0, 0.25, 0]], radHp=0,
+        tau0=2.6, lossEta=0.0008, dur=5.0, attack=0.003,
+        doubleDecay=0.5, doubletCents=1.8, phase="velocity",
+        noise=dict(mode="attack", centerHz=900, q=0.8, peakDb=-16, decay=0.045),
+        source="打弦。打弦位置1/8の櫛形特性、弦の剛性による非調和性、ハンマーフェルトの低域通過",
+        filter_="響板共振。複弦結合による二重減衰"),
     "organ": dict(name="オルガン", kind="harmonic",
-        alpha=1.15, max_n=12,
-        formants=[[500, 0.25, 0.7, 0]],
-        lowpass=[6000, 1],
-        env=dict(attack=0.045, tau0=None, release=0.25),
-        noise=[0.05, 3000, 0.6, "attack"],
+        alpha=1.15, beta=0, inharmB=0, even=1, max_n=12, fcEx=5500,
+        body=[[480, 1.8, 0.2, 0]], radHp=0,
+        tau0=None, lossEta=0, attack=0.035, release=0.18,
+        noise=dict(mode="attack", centerHz=2400, q=4.0, peakDb=-14, decay=0.07),
         source="フルーパイプのジェット励振（プリンシパル管）",
-        filter_="管体共振が倍音列を選択。発音時のチフ（息ノイズ）"),
+        filter_="管体共振が倍音列を選択。発音過渡のチフは共振経由"),
     "strings": dict(name="弦楽器（弓）", kind="harmonic",
-        alpha=1.05, max_n=16,
-        formants=[[270, 0.9, 0.35, 0], [550, 0.7, 0.4, 0], [2500, 1.2, 0.5, 0]],
-        lowpass=[8000, 1],
-        env=dict(attack=0.18, tau0=None, release=0.35),
-        noise=[0.02, 3500, 0.6, "sustain"],
+        alpha=1.0, beta=0, inharmB=0, even=1, max_n=16, fcEx=7500,
+        body=[[275, 6.0, 0.8, 0], [540, 4.5, 0.6, 0], [2500, 2.5, 1.0, 0]],
+        radHp=0, tau0=None, lossEta=0, attack=0.12, release=0.22,
+        noise=dict(mode="sustain", centerHz=3500, q=0.7, peakDb=-20, decay=0),
         source="擦弦。駒にかかる力はのこぎり波状（1/n）",
-        filter_="胴の共振（空気・板）と駒の丘（約2.5kHz）＋弓ノイズ"),
+        filter_="胴の空気・板共振と駒の丘（約2.5kHz）。弓摩擦ノイズは胴共振経由"),
     "flute": dict(name="フルート", kind="harmonic",
-        alpha=1.9, max_n=8,
-        formants=[],
-        lowpass=[3000, 1],
-        env=dict(attack=0.06, tau0=None, release=0.2),
-        noise=[0.06, 1800, 0.7, "sustain"],
+        alpha=1.85, beta=0, inharmB=0, even=1, max_n=8, fcEx=2600,
+        body=[], radHp=0, tau0=None, lossEta=0, attack=0.05, release=0.15,
+        noise=dict(mode="sustain", centerRatio=2.0, q=2.0, peakDb=-16, decay=0),
         source="エアジェット。基音が支配的で倍音は弱い",
-        filter_="開管共振＋息ノイズ"),
+        filter_="開管共振。息の乱流は気柱共振経由"),
     "clarinet": dict(name="クラリネット", kind="harmonic",
-        alpha=1.0, even=0.06, max_n=13,
-        formants=[[1500, 0.6, 0.6, 0]],
-        lowpass=[5000, 1],
-        env=dict(attack=0.05, tau0=None, release=0.2),
-        noise=[0.015, 2500, 0.8, "sustain"],
+        alpha=1.0, beta=0, inharmB=0, even=0.06, max_n=13, fcEx=4800,
+        body=[[1500, 3.0, 0.6, 0]], radHp=0,
+        tau0=None, lossEta=0, attack=0.04, release=0.15,
+        noise=dict(mode="sustain", centerHz=1500, q=1.0, peakDb=-24, decay=0),
         source="シングルリードの周期パルス",
-        filter_="閉管（円筒管）のため奇数倍音が支配的。約1.5kHzに共振域"),
+        filter_="円筒閉管のため奇数倍音が支配的。約1.5kHzの共振域"),
     "trumpet": dict(name="トランペット", kind="harmonic",
-        alpha=1.0, max_n=14,
-        formants=[[1400, 0.4, 0.6, 0]],
-        lowpass=[2800, 2], highpass=[900, 2],
-        env=dict(attack=0.03, tau0=None, release=0.2),
-        noise=[0.01, 2500, 0.8, "sustain"],
-        source="唇の振動（バズ）",
+        alpha=0.95, beta=0, inharmB=0, even=1, max_n=14, fcEx=3200,
+        body=[[1350, 2.2, 0.45, 0]], radHp=750,
+        tau0=None, lossEta=0, attack=0.025, release=0.15, brassK=0.45,
+        noise=dict(mode="sustain", centerHz=2500, q=0.8, peakDb=-26, decay=0),
+        source="唇の振動（バズ）。発音時に高次倍音が先に立つブラスiness",
         filter_="ベルの放射効率が低音で落ち、基音より2–5倍音が強い"),
     "guitar": dict(name="ギター（撥弦）", kind="harmonic",
-        alpha=1.6, comb_beta=0.18, max_n=12,
-        formants=[[100, 0.8, 0.4, 0], [200, 0.9, 0.4, 0], [450, 0.5, 0.5, 0]],
-        lowpass=[5000, 1],
-        env=dict(attack=0.004, tau0=1.3, tau_ref=700, tau_gamma=1.0, dur=3.0),
-        noise=[0.03, 2500, 0.8, "attack"],
-        source="撥弦。三角波状の初期変位（1/n^2寄り）と撥弦位置の櫛形特性",
-        filter_="胴の空気共振・表板共振"),
+        alpha=1.65, beta=0.18, inharmB=0.0001, even=1, max_n=12, fcEx=4500,
+        body=[[98, 8.0, 0.7, 0], [195, 5.0, 0.75, 0], [430, 3.0, 0.4, 0]],
+        radHp=0, tau0=1.4, lossEta=0.0012, dur=3.5, attack=0.003,
+        doubleDecay=0.45, phase="displacement",
+        noise=dict(mode="attack", centerHz=2500, q=0.8, peakDb=-18, decay=0.04),
+        source="撥弦。三角波状の初期変位と撥弦位置の櫛形特性",
+        filter_="胴の空気共振・表板共振。胴結合による二重減衰"),
     "marimba": dict(name="マリンバ", kind="modes",
-        modes=[1, 3.92, 9.24], alpha=0.5,
-        formants=[[1, 1.5, 0.3, 1]],
-        lowpass=[2500, 2],
-        env=dict(attack=0.003, tau0=0.9, tau_ref=600, tau_gamma=1.2, dur=2.5),
-        noise=[0.05, 800, 0.8, "attack"],
+        modes=[1, 3.92, 9.24], alpha=0.5, fcEx=2200,
+        body=[[1, 12.0, 1.4, 1]], radHp=0,
+        tau0=0.95, lossEta=0.0018, dur=2.5, attack=0.002,
+        doubleDecay=0.35, phase="velocity",
+        noise=dict(mode="attack", centerHz=800, q=1.0, peakDb=-16, decay=0.05),
         source="棒の固有モード（1 : 3.92 : 9.24 に調律）へのマレット打撃",
-        filter_="基音に同調した共鳴管が基音だけを増幅"),
+        filter_="基音に同調した共鳴管（高Q）が基音だけを増幅"),
     "bell": dict(name="鐘（非整数倍音）", kind="modes",
-        modes=[0.5, 1, 1.183, 1.506, 2, 2.74, 3.36, 4.07, 5.43], alpha=1.0,
-        formants=[],
-        lowpass=[900, 2], highpass=[300, 2],
-        env=dict(attack=0.003, tau0=4.5, tau_ref=500, tau_gamma=1.0, dur=6.0),
-        noise=[0.06, 2500, 0.7, "attack"],
+        modes=[0.5, 1, 1.183, 1.506, 2, 2.74, 3.36, 4.07, 5.43],
+        alpha=0.9, fcEx=1800, body=[], radHp=320,
+        tau0=4.8, lossEta=0.00025, dur=7.0, attack=0.002,
+        doubleDecay=0.25, doubletBeatHz=0.9, phase="velocity",
+        noise=dict(mode="attack", centerHz=2500, q=0.7, peakDb=-18, decay=0.06),
         source="鐘体の固有モード（ハム・プライム・ティアス・クイント・ノミナル…）",
-        filter_="打撃の低域通過＋放射の高域通過。ハムが最も長く残る"),
+        filter_="放射の高域通過。軸対称性の崩れによるモード二重化のうなり。ハムが最も長く残る"),
 }
 
 def _filter_gain(inst, f, f0):
-    """フィルター伝達 H(f)。f は部分音の絶対周波数、f0 は基音 [Hz]。"""
+    """共振体伝達 R(f) と励振・放射の周波数特性の積。"""
     h = 1.0
-    for freq, gain, width, track in inst.get("formants", []):
-        fc = freq * f0 if track else freq
-        h += gain * math.exp(-0.5 * (math.log2(f / fc) / width) ** 2)
-    if inst.get("lowpass"):
-        fc, order = inst["lowpass"]
-        h /= math.sqrt(1 + (f / fc) ** (2 * order))
-    if inst.get("highpass"):
-        fc, order = inst["highpass"]
-        h /= math.sqrt(1 + (fc / f) ** (2 * order))
+    for fc0, q, gain, track in inst.get("body", []):
+        fc = fc0 * f0 if track else fc0
+        u = f / fc
+        h += gain * (u / q) / math.sqrt((1 - u * u) ** 2 + (u / q) ** 2)
+    if inst.get("fcEx"):
+        h /= math.sqrt(1 + (f / inst["fcEx"]) ** 4)
+    if inst.get("radHp"):
+        h /= math.sqrt(1 + (inst["radHp"] / f) ** 4)
     return h
 
 _POWER_REF = sum(a * a for _, a in INSTRUMENTS["standard"]["partials"])
@@ -164,8 +165,8 @@ def instrument_partials(key, f0=F_BASE):
             raw.append((ratio, amp))
     else:
         raw = []
-        beta = inst.get("comb_beta")
-        b_ih = inst.get("inharmonic_B", 0.0)
+        beta = inst.get("beta")
+        b_ih = inst.get("inharmB", 0.0)
         for n in range(1, inst["max_n"] + 1):
             ratio = n * math.sqrt(1 + b_ih * n * n)
             f = f0 * ratio
@@ -182,11 +183,14 @@ def instrument_partials(key, f0=F_BASE):
     return [(r, a * scale) for r, a in raw]
 
 def partial_tau(inst, f):
-    """部分音（絶対周波数 f）の減衰時定数 [秒]。持続音は None。"""
-    env = inst["env"]
-    if env.get("tau0") is None:
+    """部分音（絶対周波数 f）の減衰時定数 [秒]。持続音は None。
+
+    tau(f) = 1 / (1/tau0 + pi*lossEta*f)
+    （支持部・放射の基準損失＋周波数比例の内部損失）
+    """
+    if inst.get("tau0") is None:
         return None
-    return env["tau0"] / (1 + (f / env["tau_ref"]) ** env["tau_gamma"])
+    return 1.0 / (1.0 / inst["tau0"] + math.pi * inst.get("lossEta", 0.0) * f)
 
 def inharmonicity(partials):
     """部分音の整数倍音からのズレの振幅加重平均 [cents]。
@@ -351,7 +355,7 @@ EXAMPLES = [
 
 if __name__ == "__main__":
     print(f"基準実効幅 W0 = {W0:.2f} cents\n")
-    print("## 楽器モデル（ソース・フィルター、基音261.63Hzでの部分音）\n")
+    print("## 楽器モデル（励振 → 共振 → 放射、基音261.63Hzでの部分音）\n")
     print("| 楽器 | 音源 | フィルター | 部分音数 | ズレ加重平均 [cents] | T係数 |")
     print("|---|---|---|---:|---:|---:|")
     for key, inst in INSTRUMENTS.items():
