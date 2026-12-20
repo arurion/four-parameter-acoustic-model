@@ -14,17 +14,19 @@
 <div class="grid">
   <section class="card">
     <h2>入力</h2>
-    <label for="preset">代表例</label>
+    <label for="preset">和音プリセット（11-limitまで）</label>
     <select id="preset"></select>
+    <label for="instrument">楽器の音色（部分音構成は近似）</label>
+    <select id="instrument"></select>
     <label for="cents">セント列（最低音=0、カンマ区切り）</label>
     <input type="text" id="cents">
     <label for="ratios">整数比（例: 4,5,6。入力するとセント列へ変換）</label>
     <input type="text" id="ratios" placeholder="4,5,6">
-    <label><input type="checkbox" id="inh"> 非整数倍音（鐘・金属音）として扱う</label>
     <div id="err"></div>
     <button id="play">▶ 鳴らす（基準261.63Hz）</button>
     <p class="note">ボイシング（実際の配置）を入力とするため、m7(add4) と m7(11) のような
-    音名が同じで配置だけ違う響きも区別できます。</p>
+    音名が同じで配置だけ違う響きも区別できます。楽器を変えると部分音構成が変わり、
+    濁り度Rと音色度T（非整数倍音の楽器）と試聴の波形に反映されます。</p>
     <h2 class="mt16">4パラメータ</h2>
     <div id="bars"></div>
   </section>
