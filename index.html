@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>4パラメータ音響モデル</title>
-<link rel="stylesheet" href="style.css?v=20261220-4">
+<link rel="stylesheet" href="style.css?v=20261220-5">
 </head>
 <body>
 <h1>4パラメータ音響モデル</h1>
-<div class="sub">純正度P × 音色度T × 安定度（選択肢数U）× 濁り度R。定数は暫定値・聴感較正未実施。
+<div class="sub">v2再設計版。純正度P × 音色度T × 安定度（選択肢数U）× 濁り度R。定数は暫定値・聴感較正未実施。
 詳細は <a href="4パラメータ音響モデル.md">文書</a>、計算式はPython参照実装 <code>calc_4params.py</code> と同一です。</div>
 
 <div class="grid">
@@ -16,7 +16,7 @@
     <h2>入力</h2>
     <label for="preset">和音プリセット（11-limitまで）</label>
     <select id="preset"></select>
-    <label for="instrument">楽器の音色（試聴はFluidR3_GMサウンドフォント、指標は物理モデル近似）</label>
+    <label for="instrument">楽器の音色（試聴のみ。指標は標準条件で計算）</label>
     <select id="instrument"></select>
     <label for="cents">セント列（最低音=0、カンマ区切り）</label>
     <input type="text" id="cents">
@@ -25,9 +25,9 @@
     <div id="err"></div>
     <button id="play">▶ 鳴らす（基準261.63Hz）</button>
     <p class="note">ボイシング（実際の配置）を入力とするため、m7(add4) と m7(11) のような
-    音名が同じで配置だけ違う響きも区別できます。楽器を変えると、指標側は
-    励振・共振・放射の物理モデルから計算される部分音が変わり、濁り度Rと
-    音色度T（非整数倍音の楽器）に反映されます。試聴はFluidR3_GM
+    音名が同じで配置だけ違う響きも区別できます。指標は標準条件
+    （最低音C4 = 261.63Hz、各音は第1〜第6倍音）で計算し、楽器の選択は
+    試聴にだけ反映されます。試聴はFluidR3_GM
     サウンドフォントの実サンプルで、選択した楽器のデータ（約2–3MB）を
     初回だけ読み込みます。純正比・微分音は最寄りの半音サンプルを
     ピッチシフトして正確な周波数で鳴らします。和音プリセットを選んでも楽器の選択は変わりません。</p>
@@ -45,23 +45,23 @@
   </section>
 
   <section class="card">
-    <h2>仮想基音スペクトラム（0–1200¢）</h2>
+    <h2>ルート候補スペクトラム（0–1200¢）</h2>
     <canvas id="spec" width="640" height="360"></canvas>
-    <p class="note">山が1つに鋭く立つほど安定、複数に割れる・滲むほど不安定（選択肢数Uが大きい）。</p>
+    <p class="note">ピッチクラス円環上で倍音1,3,5,7の型を当てはめたもの。山が1つに鋭く立つほど安定、複数に割れる・滲むほど不安定（選択肢数Uが大きい）。主要山数と拮抗度で「競合」と「拡散」を区別します。</p>
   </section>
 </div>
 
 <section class="card mt16">
   <h2>一般的な和音の安定表（安定度の高い順）</h2>
-  <p class="note">ルートポジションの密集配置、構成比は純正比です。安定度・選択肢数U・純正度Pは
-  楽器に依存せず、音色度Tと濁り度R_logは選択中の楽器（現在: <span id="stability-inst"></span>）に追随します。
+  <p class="note">ルートポジションの密集配置、構成比は純正比、標準条件（C4、第1〜第6倍音）で計算します。
   定数は暫定値で、聴感較正は未実施です。行をクリックするとその和音を入力へ読み込みます。
-  なお減七・増三和音などは12平均律では対称性のため値が大きく変わります（文書§6参照）。</p>
+  なお減七・増三和音などは12平均律では対称性のため値が大きく変わります（文書参照）。</p>
   <div class="table-wrap">
   <table class="stability">
     <thead><tr>
       <th class="num">順位</th><th>和音</th><th class="num">構成比</th>
       <th class="num">安定度</th><th class="num">選択肢数U</th>
+      <th class="num">主要山数</th><th class="num">拮抗度</th>
       <th class="num">純正度P</th><th class="num">音色度T</th><th class="num">濁り度R_log</th>
     </tr></thead>
     <tbody id="stability-body"></tbody>
@@ -69,6 +69,6 @@
   </div>
 </section>
 
-<script src="app.js?v=20261220-4"></script>
+<script src="app.js?v=20261220-5"></script>
 </body>
 </html>

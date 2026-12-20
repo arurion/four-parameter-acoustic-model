@@ -1,256 +1,245 @@
 "use strict";
-const F_BASE = 261.63;
-
-/* ---- 楽器モデル（励振 → 共振 → 放射） ----
+/* 4パラメータ音響モデル v2。
    Python参照実装 calc_4params.py と同一の定義・計算式。
-   指標計算（instrumentPartials）専用の物理モデル。試聴は実サンプルの
-   サウンドフォント（FluidR3_GM）へ切り替えたため、指標の部分音列と
-   試聴音の実スペクトルは一致しない近似である。
+   旧モデルの不整合（順位逆転・手動フラグ・隠れた前提）を直した再設計版。
+   定数は暫定値で、聴感較正は未実施。4軸は独立とは主張しない。
 
-   注意:
-   - パラメータは典型的な物理オーダーの近似であり、実測値ではない。
-   - 聴感実験による較正は未実施である。
+   入力: 音の並び（最低音=1の周波数比）、最低音の絶対音高
+   （標準条件 C4 = 261.63 Hz）、各音の部分音（標準条件は第1〜第6倍音、
+   強さは倍音番号の逆数）。単一の非整数音は部分音リストをそのまま渡す。
+   試聴はFluidR3_GMサウンドフォントで、指標は標準条件で計算する。
+   試聴サンプルの実スペクトルとは一致しない近似である。 */
+const F_BASE = 261.63;
+const PARTIALS = [1,2,3,4,5,6].map(m => [m, 1/m]);
 
-   部分音振幅 a_n = E(n, f_n) · R(f_n, f0) · H_rad(f_n)（総パワー正規化）
-   E = 励振スペクトル: n^-alpha（音源傾斜）、偶数倍音抑制 even（閉管）、
-       励振位置 beta の櫛形特性 |sin(pi·n·beta)|、低域通過 fcEx [Hz]。
-       弦の剛性 inharmB で f_n = n·f0·sqrt(1 + B·n^2)。
-       棒・鐘は固有モード比 modes を使用。
-   R = 共振体伝達: 2次共振器の並列和。
-       body = [[中心Hz, Q, ピーク利得, 音高追随フラグ], ...]。
-       各項はピークで利得 g になるよう正規化:
-       g·(u/Q)/sqrt((1-u^2)^2 + (u/Q)^2), u = f/fc。
-   H_rad = 放射効率: radHp [Hz] の高域通過。主成分が完全に消えないよう
-       下限 radFloor を持つ: max(radFloor, 1/sqrt(1+(radHp/f)^4))。
-   減衰: tau(f) = 1 / (1/tau0 + pi·lossEta·f)。
-       tau0=null は持続音（自励発振で損失が補われる）。
-   noise = 励振ノイズ（試聴のみ）: 共振体フィルタ経由でピーク正規化済み。 */
+/* 試聴用楽器（指標計算には使わない。標準・純音は参照用の正弦合成） */
 const INSTRUMENTS = {
-  standard: {name:"標準（1–3倍音）", kind:"reference", partials:[[1,1],[2,0.5],[3,1/3]], tau0:null, attack:0.015, release:0.15, noise:null, sourceDesc:"参照用（物理楽器ではない）", filterDesc:"なし"},
-  sine: {name:"純音（サイン波）", kind:"reference", partials:[[1,1]], tau0:null, attack:0.015, release:0.15, noise:null, sourceDesc:"単一正弦波", filterDesc:"なし"},
-  piano: {name:"ピアノ", kind:"harmonic", alpha:0.9, beta:0.125, inharmB:0.0004, even:1, max_n:14, fcEx:3000, body:[[220,2.5,0.6,0],[1100,2.0,0.25,0]], radHp:0, radFloor:0, tau0:3.2, lossEta:0.00045, dur:5.0, attack:0.003, doubleDecay:0.35, doubletCents:1.6, phase:"velocity", noise:{mode:"attack", centerHz:900, q:0.8, peakDb:-18, decay:0.045}, sourceDesc:"打弦。打弦位置1/8の櫛形特性、弦の剛性による非調和性、ハンマーフェルトの低域通過", filterDesc:"響板共振。複弦結合による二重減衰"},
-  organ: {name:"オルガン", kind:"harmonic", alpha:1.15, beta:0, inharmB:0, even:1, max_n:12, fcEx:5500, body:[[480,1.8,0.2,0]], radHp:0, radFloor:0, tau0:null, lossEta:0, attack:0.025, release:0.18, noise:{mode:"attack", centerHz:2400, q:3.5, peakDb:-16, decay:0.065}, sourceDesc:"フルーパイプのジェット励振（プリンシパル管）", filterDesc:"管体共振が倍音列を選択。発音過渡のチフは共振経由"},
-  strings: {name:"弦楽器（弓）", kind:"harmonic", alpha:1.0, beta:0, inharmB:0, even:1, max_n:16, fcEx:7500, body:[[275,5.0,0.75,0],[540,4.0,0.55,0],[2500,2.5,0.9,0]], radHp:0, radFloor:0, tau0:null, lossEta:0, attack:0.075, release:0.22, noise:{mode:"sustain", centerHz:3200, q:0.7, peakDb:-22, decay:0}, sourceDesc:"擦弦。駒にかかる力はのこぎり波状（1/n）", filterDesc:"胴の空気・板共振と駒の丘（約2.5kHz）。弓摩擦ノイズは胴共振経由"},
-  flute: {name:"フルート", kind:"harmonic", alpha:1.75, beta:0, inharmB:0, even:1, max_n:8, fcEx:2800, body:[], radHp:0, radFloor:0, tau0:null, lossEta:0, attack:0.04, release:0.15, noise:{mode:"sustain", centerRatio:2.0, q:2.0, peakDb:-18, decay:0}, sourceDesc:"エアジェット。基音が支配的で倍音は弱い", filterDesc:"開管共振。息の乱流は気柱共振経由"},
-  clarinet: {name:"クラリネット", kind:"harmonic", alpha:1.0, beta:0, inharmB:0, even:0.08, max_n:13, fcEx:4800, body:[[1500,3.0,0.55,0]], radHp:0, radFloor:0, tau0:null, lossEta:0, attack:0.03, release:0.15, noise:{mode:"sustain", centerHz:1500, q:1.0, peakDb:-24, decay:0}, sourceDesc:"シングルリードの周期パルス", filterDesc:"円筒閉管のため奇数倍音が支配的。約1.5kHzの共振域"},
-  trumpet: {name:"トランペット", kind:"harmonic", alpha:0.95, beta:0, inharmB:0, even:1, max_n:14, fcEx:3400, body:[[1350,2.2,0.45,0]], radHp:620, radFloor:0.35, tau0:null, lossEta:0, attack:0.02, release:0.15, brassK:0.4, noise:{mode:"sustain", centerHz:2400, q:0.8, peakDb:-26, decay:0}, sourceDesc:"唇の振動（バズ）。発音時に高次倍音が先に立つブラスiness", filterDesc:"ベルの放射効率が低音で落ちるが下限を確保し、基音を保ちつつ2–5倍音を強調"},
-  guitar: {name:"ギター（撥弦）", kind:"harmonic", alpha:1.55, beta:0.18, inharmB:0.0001, even:1, max_n:12, fcEx:4500, body:[[98,7.0,0.65,0],[195,4.5,0.7,0],[430,3.0,0.4,0]], radHp:0, radFloor:0, tau0:2.0, lossEta:0.0007, dur:4.0, attack:0.003, doubleDecay:0.35, phase:"displacement", noise:{mode:"attack", centerHz:2400, q:0.8, peakDb:-19, decay:0.04}, sourceDesc:"撥弦。三角波状の初期変位と撥弦位置の櫛形特性", filterDesc:"胴の空気共振・表板共振。胴結合による二重減衰"},
-  marimba: {name:"マリンバ", kind:"modes", modes:[1,3.92,9.24], alpha:0.5, fcEx:2400, body:[[1,10.0,1.3,1]], radHp:0, radFloor:0, tau0:1.2, lossEta:0.0010, dur:2.8, attack:0.002, doubleDecay:0.25, phase:"velocity", noise:{mode:"attack", centerHz:800, q:1.0, peakDb:-18, decay:0.045}, sourceDesc:"棒の固有モード（1 : 3.92 : 9.24 に調律）へのマレット打撃", filterDesc:"基音に同調した共鳴管（高Q）が基音だけを増幅"},
-  bell: {name:"鐘（非整数倍音）", kind:"modes", modes:[0.5,1,1.183,1.506,2,2.74,3.36,4.07,5.43], alpha:0.9, fcEx:2000, body:[], radHp:280, radFloor:0.38, tau0:5.5, lossEta:0.00018, dur:7.5, attack:0.002, doubleDecay:0.2, doubletBeatHz:0.8, phase:"velocity", noise:{mode:"attack", centerHz:2400, q:0.7, peakDb:-20, decay:0.055}, sourceDesc:"鐘体の固有モード（ハム・プライム・ティアス・クイント・ノミナル…）", filterDesc:"放射の高域通過（下限付き）。軸対称性の崩れによるモード二重化のうなり"},
+  standard: {name:"標準（1–6倍音）"},
+  sine: {name:"純音（サイン波）"},
+  piano: {name:"ピアノ"},
+  organ: {name:"オルガン"},
+  strings: {name:"弦楽器（弓）"},
+  flute: {name:"フルート"},
+  clarinet: {name:"クラリネット"},
+  trumpet: {name:"トランペット"},
+  guitar: {name:"ギター（撥弦）"},
+  marimba: {name:"マリンバ"},
+  bell: {name:"鐘（非整数倍音）"},
 };
 
-const POWER_REF = INSTRUMENTS.standard.partials.reduce((s,[,a])=>s+a*a, 0);
-
-function filterGain(inst, f, f0){
-  let h = 1;
-  for(const [fc0, q, gain, track] of inst.body || []){
-    const fc = track ? fc0 * f0 : fc0;
-    if(fc <= 0 || q <= 0) continue;
-    const u = f / fc;
-    h += gain * (u / q) / Math.sqrt(Math.pow(1 - u * u, 2) + Math.pow(u / q, 2));
-  }
-  if(inst.fcEx) h /= Math.sqrt(1 + Math.pow(f / inst.fcEx, 4));
-  if(inst.radHp){
-    const hp = 1 / Math.sqrt(1 + Math.pow(inst.radHp / Math.max(1e-6, f), 4));
-    const floor = inst.radFloor || 0;
-    h *= Math.max(floor, hp);
-  }
-  return h;
-}
-
-function instrumentPartials(key, f0 = F_BASE){
-  const inst = INSTRUMENTS[key];
-  let raw;
-  if(inst.kind === "reference"){
-    raw = inst.partials.map(([r,a]) => [r, a]);
-  }else if(inst.kind === "modes"){
-    raw = inst.modes.map(ratio =>
-      [ratio, Math.pow(ratio, -inst.alpha) * filterGain(inst, f0 * ratio, f0)]);
-  }else{
-    raw = [];
-    for(let n = 1; n <= inst.max_n; n++){
-      const ratio = n * Math.sqrt(1 + (inst.inharmB || 0) * n * n);
-      const f = f0 * ratio;
-      if(f > 14000) break;
-      let amp = Math.pow(n, -inst.alpha);
-      if(n % 2 === 0) amp *= (inst.even ?? 1);
-      if(inst.beta) amp *= Math.abs(Math.sin(Math.PI * n * inst.beta));
-      amp *= filterGain(inst, f, f0);
-      raw.push([ratio, amp]);
-    }
-  }
-  const pwr = raw.reduce((s,[,a])=>s+a*a, 0);
-  const scale = pwr > 0 ? Math.sqrt(POWER_REF / pwr) : 1;
-  return raw.map(([r,a]) => [r, a * scale]);
-}
-
-function partialTau(inst, f){
-  if(inst.tau0 == null) return null;
-  return 1 / (1 / inst.tau0 + Math.PI * (inst.lossEta || 0) * f);
-}
-
-function inharmonicity(partials){
-  const totalAmp = partials.reduce((s,[,a])=>s+a, 0);
-  if(totalAmp <= 0) return 0;
-  let dev = 0;
-  for(const [ratio, amp] of partials){
-    const grid = Math.max(1, Math.round(ratio * 2)) / 2;
-    dev += amp * Math.abs(1200 * Math.log2(ratio / grid));
-  }
-  return dev / totalAmp;
-}
-
-/* ---- Python参照実装 calc_4params.py と同一の計算式 ---- */
-function purity(freqs){
-  const k = freqs.length; let best = 0;
-  for(let n1 = 1; n1 <= 600; n1++){
-    let errSq = 0, prod = 1;
+/* 純正度 P: 仮想基音を連続探索し、ガウス一致度（許容幅13セント）×
+   倍音番号の重み n^-0.65 の幾何平均。仮想基音が約22Hzを下回る候補は減衰。 */
+function purity(freqs, fBase = F_BASE, sigma = 13, alpha = 0.65, fAud = 22){
+  let best = 0;
+  for(let x = Math.log2(12 / fBase); x < 0.02; x += 2 / 1200){
+    const g = Math.pow(2, x);
+    let logSum = 0;
     for(const f of freqs){
-      const val = n1 * f, nj = Math.round(val);
-      const cents = 1200 * Math.log2(val / nj);
-      errSq += cents * cents; prod *= nj;
+      const ratio = f / g;
+      const n = Math.max(1, Math.round(ratio));
+      const err = 1200 * Math.log2(ratio / n);
+      const gauss = Math.exp(-0.5 * Math.pow(err / sigma, 2));
+      logSum += Math.log(Math.max(1e-8, gauss * Math.pow(n, -alpha)));
     }
-    const rms = Math.sqrt(errSq / k), nMean = Math.pow(prod, 1 / k);
-    const h = 1 / (1 + 0.15 * Math.pow(Math.max(0, nMean - 1), 0.65));
-    const m = Math.exp(-rms * rms / (2 * 8 * 8));
-    best = Math.max(best, h * m);
+    const geo = Math.exp(logSum / freqs.length);
+    const aud = 1 / (1 + Math.pow(fAud / (g * fBase), 4));
+    best = Math.max(best, geo * Math.pow(aud, 0.4));
   }
-  return Math.round(best * 100);
+  return 100 * best;
 }
 
-function timbre(freqs, instrument){
-  const span = Math.log2(freqs[freqs.length-1] / freqs[0]);
-  const s = 1 - Math.exp(-0.7 * span * span);
-  const jump = Math.min(1, Math.log2(freqs[1] / freqs[0]));
-  let raw = 0.65 * s + 0.35 * jump;
-  raw *= Math.exp(-0.002 * inharmonicity(instrumentPartials(instrument)));
-  return Math.min(99, Math.round(raw * 100));
-}
-
-function roughness(freqs, instrument){
-  const partials = [];
-  freqs.forEach((f, j) => {
-    for(const [ratio, amp] of instrumentPartials(instrument, F_BASE * f))
-      partials.push([j, F_BASE * f * ratio, amp]);
-  });
-  let total = 0;
-  for(let a = 0; a < partials.length; a++) for(let b = a+1; b < partials.length; b++){
-    const [s1,hz1,amp1] = partials[a], [s2,hz2,amp2] = partials[b];
-    if(s1 === s2) continue;
-    const fMin = Math.min(hz1,hz2), df = Math.abs(hz2-hz1);
-    if(df < 0.1) continue;
-    const x = 0.24 / (0.021 * fMin + 19) * df;
-    const curve = Math.max(0, 5.531 * (Math.exp(-3.5*x) - Math.exp(-5.75*x)));
-    total += Math.sqrt(amp1*amp2) * curve;
+/* 音色度 T: 最低音との整合度 × 密集していないこと ×
+   離れすぎていないこと（1300セント超の空白で減点）。手動ペナルティなし。 */
+function timbre(freqs){
+  if(freqs.length === 1) return 100;
+  let bestH = 0;
+  for(const div of [1,2,3,4]){
+    const f0 = freqs[0] / div;
+    let sum = 0;
+    for(const f of freqs){
+      const ratio = f / f0;
+      const n = Math.max(1, Math.round(ratio));
+      const err = 1200 * Math.log2(ratio / n);
+      sum += Math.exp(-0.5 * Math.pow(err / 18, 2));
+    }
+    bestH = Math.max(bestH, sum / freqs.length * Math.pow(div, -0.30));
   }
-  return [total, Math.log2(1 + total)];
+  const adj = [];
+  for(let i = 0; i < freqs.length - 1; i++)
+    adj.push(1200 * Math.log2(freqs[i+1] / freqs[i]));
+  const nonCrowd = adj.reduce((s,a) => s + 1 - Math.exp(-Math.pow(a / 380, 1.5)), 0) / adj.length;
+  const cohesion = Math.exp(-Math.pow(Math.max(0, (Math.max(...adj) - 1300) / 1400), 2));
+  return 100 * bestH * (0.35 + 0.65 * nonCrowd) * cohesion;
 }
 
-function spectrumScores(freqs, step=5, sigma=16){
+/* ルート候補スペクトラム: ピッチクラス円環上で倍音1,3,5,7の型を当てはめる */
+function spectrumScores(freqs, sigma = 18, gamma = 0.55){
+  const harms = [1,3,5,7];
+  const tmplC = harms.map(m => (1200 * Math.log2(m)) % 1200);
+  const tmplW = harms.map(m => Math.pow(m, -gamma));
+  const pcs = [];
+  for(const p of freqs.map(f => (1200 * Math.log2(f)) % 1200).sort((a,b)=>a-b)){
+    if(!pcs.length || pcs.every(q => Math.min(Math.abs(p-q), 1200-Math.abs(p-q)) > 5))
+      pcs.push(p);
+  }
   const scores = [];
-  for(let i = 0; i < 1200/step; i++){
-    const c = i*step; let best = 0;
-    for(let octave = 0; octave < 5; octave++){
-      const f0 = Math.pow(2, c/1200 - octave);
-      if(f0 > 1.03) continue;
-      let total = 0;
-      for(const f of freqs){
-        const ratio = f / f0, nj = Math.round(ratio);
-        if(nj < 1 || nj > 16) continue;
-        const err = 1200 * Math.log2(ratio / nj);
-        total += Math.exp(-err*err/(2*sigma*sigma)) / Math.pow(nj, 0.25);
+  for(let i = 0; i < 240; i++){
+    const c = i * 5;
+    let total = 0;
+    for(const p of pcs){
+      let best = 0;
+      for(let k = 0; k < harms.length; k++){
+        const d = Math.abs(p - (c + tmplC[k]) % 1200);
+        const dist = Math.min(d, 1200 - d);
+        best = Math.max(best, tmplW[k] * Math.exp(-0.5 * Math.pow(dist / sigma, 2)));
       }
-      best = Math.max(best, total);
+      total += best;
     }
-    scores.push(best);
+    scores.push(total);
   }
   return scores;
 }
 
-function spectrumWidth(freqs, step=5){
-  const scores = spectrumScores(freqs, step);
+/* 選択肢数 U・安定度・主要山数・拮抗度。
+   安定度 = 100*exp(-0.35*(U-1)) は表示用換算で独立量ではない。 */
+function rootAmbiguity(freqs, sigma = 18, beta = 9){
+  const scores = spectrumScores(freqs, sigma);
   const maxS = Math.max(...scores);
-  const exps = scores.map(s => Math.exp(14 * (s/maxS - 1)));
-  const total = exps.reduce((a,b)=>a+b,0);
-  let entropy = 0;
-  for(const e of exps){ const p = e/total; if(p > 1e-12) entropy -= p * Math.log(p); }
-  return step * Math.exp(entropy);
+  const step = 5;
+  const effWidth = normalized => {
+    const exps = normalized.map(v => Math.exp(beta * (v - 1)));
+    const total = exps.reduce((a,b)=>a+b, 0);
+    let entropy = 0;
+    for(const e of exps){
+      const p = e / total;
+      if(p > 1e-12) entropy -= p * Math.log(p);
+    }
+    return step * Math.exp(entropy);
+  };
+  const width = effWidth(scores.map(s => s / maxS));
+  const ref = effWidth(Array.from({length:240}, (_,i) =>
+    Math.exp(-0.5 * Math.pow(Math.min(i*step, 1200-i*step) / sigma, 2))));
+  const u = Math.max(1, width / ref);
+  const stability = 100 * Math.exp(-0.35 * (u - 1));
+  const peaks = [];
+  for(let i = 0; i < 240; i++){
+    if(scores[i] >= scores[(i+239)%240] && scores[i] >= scores[(i+1)%240]
+       && scores[i] >= 0.4 * maxS)
+      peaks.push([scores[i], i * step]);
+  }
+  peaks.sort((a,b)=>b[0]-a[0]);
+  const merged = [];
+  for(const [sv, c] of peaks){
+    if(merged.every(([,mc]) => Math.min(Math.abs(c-mc), 1200-Math.abs(c-mc)) > 40))
+      merged.push([sv, c]);
+  }
+  const nPeaks = merged.filter(([sv]) => sv >= 0.8 * maxS).length;
+  const rivalry = merged.length >= 2 ? merged[1][0] / merged[0][0] : 0;
+  return {u, stability, peaks:nPeaks, rivalry};
 }
 
-const W0 = spectrumWidth([1,2,3,4]);
+function pairRoughness(partials){
+  let total = 0;
+  for(let a = 0; a < partials.length; a++) for(let b = a+1; b < partials.length; b++){
+    const [hz1, amp1] = partials[a], [hz2, amp2] = partials[b];
+    const df = Math.abs(hz2 - hz1);
+    if(df < 0.1) continue;
+    const x = 0.24 / (0.021 * Math.min(hz1, hz2) + 19) * df;
+    const curve = Math.max(0, 5.5318 * (Math.exp(-3.5*x) - Math.exp(-5.75*x)));
+    total += Math.sqrt(amp1 * amp2) * curve;
+  }
+  return total;
+}
 
-function metrics(freqs, instrument){
-  const width = spectrumWidth(freqs);
-  const u = Math.max(1, width / W0);
-  const stability = Math.round(Math.exp(-0.32 * (u - 1)) * 100);
-  const [raw, rLog] = roughness(freqs, instrument);
-  return {p:purity(freqs), t:timbre(freqs,instrument), stability, u, raw, rLog};
+/* 濁り度: 多音では各音単体の内部粗さを差し引く。
+   単一非整数音（single）は部分音リスト自身の干渉を測る。 */
+function roughness(freqs, single = false){
+  let raw;
+  if(single){
+    raw = pairRoughness(freqs.map((f,j) => [F_BASE * f, 1 / (1 + 0.5 * j)]));
+  }else{
+    const all = [];
+    let selfRaw = 0;
+    for(const f of freqs){
+      const note = PARTIALS.map(([m,amp]) => [F_BASE * f * m, amp]);
+      all.push(...note);
+      selfRaw += pairRoughness(note);
+    }
+    raw = Math.max(0, pairRoughness(all) - selfRaw);
+  }
+  return [raw, Math.log2(1 + raw)];
+}
+
+function metrics(freqs, single = false){
+  const root = rootAmbiguity(freqs);
+  const [raw, rLog] = roughness(freqs, single);
+  return {p:purity(freqs), t:timbre(freqs), stability:root.stability,
+          u:root.u, peaks:root.peaks, rivalry:root.rivalry, raw, rLog};
 }
 
 const fromRatios = r => r.map(x => x / r[0]);
 const fromCents  = c => c.map(x => Math.pow(2, x/1200));
 const toCents    = f => f.map(x => Math.round(1200*Math.log2(x/f[0])*10)/10);
 
-/* ---- 和音プリセット（11-limitまで）: [グループ, 名前, 周波数比, 推奨楽器] ---- */
+/* ---- 和音プリセット（11-limitまで）: [グループ, 名前, 周波数比, single]（single=trueは単一音の部分音リスト） ---- */
 const EXAMPLES = [
-  ["基本", "自然倍音 1:2:3:4", fromRatios([1,2,3,4]), "standard"],
-  ["3-limit", "完全五度 2:3", fromRatios([2,3]), "standard"],
-  ["3-limit", "完全四度 3:4", fromRatios([3,4]), "standard"],
-  ["3-limit", "sus4 6:8:9", fromRatios([6,8,9]), "standard"],
-  ["3-limit", "sus2 8:9:12", fromRatios([8,9,12]), "standard"],
-  ["3-limit", "五度堆積 4:6:9", fromRatios([4,6,9]), "standard"],
-  ["3-limit", "四度堆積 9:12:16", fromRatios([9,12,16]), "standard"],
-  ["3-limit", "ピタゴラス長三和音 64:81:96", fromRatios([64,81,96]), "standard"],
-  ["3-limit", "ピタゴラス短三和音 54:64:81", fromRatios([54,64,81]), "standard"],
-  ["3-limit", "ピタゴラスm7 54:64:81:96", fromRatios([54,64,81,96]), "standard"],
-  ["5-limit", "長三和音 4:5:6", fromRatios([4,5,6]), "standard"],
-  ["5-limit", "短三和音 10:12:15", fromRatios([10,12,15]), "standard"],
-  ["5-limit", "増三和音 16:20:25", fromRatios([16,20,25]), "standard"],
-  ["5-limit", "減三和音 45:54:64", fromRatios([45,54,64]), "standard"],
-  ["5-limit", "M7 8:10:12:15", fromRatios([8,10,12,15]), "standard"],
-  ["5-limit", "m7 10:12:15:18", fromRatios([10,12,15,18]), "standard"],
-  ["5-limit", "属七（9/5型）20:25:30:36", fromRatios([20,25,30,36]), "standard"],
-  ["5-limit", "長6 12:15:18:20", fromRatios([12,15,18,20]), "standard"],
-  ["5-limit", "短6 30:36:45:50", fromRatios([30,36,45,50]), "standard"],
-  ["5-limit", "add9 8:9:10:12", fromRatios([8,9,10,12]), "standard"],
-  ["5-limit", "M9 8:9:10:12:15", fromRatios([8,9,10,12,15]), "standard"],
-  ["5-limit", "m9 20:24:30:36:45", fromRatios([20,24,30,36,45]), "standard"],
-  ["5-limit", "半減七 45:54:64:81", fromRatios([45,54,64,81]), "standard"],
-  ["7-limit", "調和7th 4:5:6:7", fromRatios([4,5,6,7]), "standard"],
-  ["7-limit", "オープン 2:3:5:7", fromRatios([2,3,5,7]), "standard"],
-  ["7-limit", "セプティマルマイナー 6:7:9", fromRatios([6,7,9]), "standard"],
-  ["7-limit", "セプティマルm7 12:14:18:21", fromRatios([12,14,18,21]), "standard"],
-  ["7-limit", "サブメジャー 14:18:21", fromRatios([14,18,21]), "standard"],
-  ["7-limit", "セプティマルsus4 14:16:21", fromRatios([14,16,21]), "standard"],
-  ["7-limit", "属七・五度省略 4:5:7", fromRatios([4,5,7]), "standard"],
-  ["7-limit", "半減七 5:6:7:9", fromRatios([5,6,7,9]), "standard"],
-  ["7-limit", "減七 30:35:42:50", fromRatios([30,35,42,50]), "standard"],
-  ["7-limit", "調和9th 8:9:10:12:14", fromRatios([8,9,10,12,14]), "standard"],
-  ["11-limit", "11th倍音和音 8:9:10:11", fromRatios([8,9,10,11]), "standard"],
-  ["11-limit", "長三和音+11th密集 8:10:11:12", fromRatios([8,10,11,12]), "standard"],
-  ["11-limit", "中立三度 18:22:27", fromRatios([18,22,27]), "standard"],
-  ["11-limit", "中立三度m7 18:22:27:33", fromRatios([18,22,27,33]), "standard"],
-  ["11-limit", "11/8増四度 8:11:12", fromRatios([8,11,12]), "standard"],
-  ["11-limit", "11/8+調和7th 8:11:14", fromRatios([8,11,14]), "standard"],
-  ["11-limit", "中立二度 10:11:15", fromRatios([10,11,15]), "standard"],
-  ["11-limit", "中立七度 6:9:11", fromRatios([6,9,11]), "standard"],
-  ["11-limit", "11-limit三和音 11:14:18", fromRatios([11,14,18]), "standard"],
-  ["11-limit", "セプティマル+11th 6:7:9:11", fromRatios([6,7,9,11]), "standard"],
-  ["11-limit", "調和7th+11th 4:5:6:7:11", fromRatios([4,5,6,7,11]), "standard"],
-  ["11-limit", "オープン 2:3:5:7:11", fromRatios([2,3,5,7,11]), "standard"],
-  ["その他・比較", "m7(add4) 密集", fromCents([0,315.6,498,702,1017.6]), "standard"],
-  ["その他・比較", "m7(11) オープン", fromCents([0,315.6,702,1017.6,1698]), "standard"],
-  ["その他・比較", "aug (12平均律)", fromCents([0,400,800]), "standard"],
-  ["その他・比較", "dim7 (12平均律)", fromCents([0,300,600,900]), "standard"],
-  ["その他・比較", "長三和音 (12平均律)", fromCents([0,400,700]), "standard"],
-  ["その他・比較", "半音クラスター (4音)", fromCents([0,100,200,300]), "standard"],
-  ["その他・比較", "鐘の部分音 (ハム基準)", [1,2,2.366,3.012,4,5.48,6.72,8.14,10.86], "sine"],
+  ["基本", "自然倍音 1:2:3:4", fromRatios([1,2,3,4]), false],
+  ["3-limit", "完全五度 2:3", fromRatios([2,3]), false],
+  ["3-limit", "完全四度 3:4", fromRatios([3,4]), false],
+  ["3-limit", "sus4 6:8:9", fromRatios([6,8,9]), false],
+  ["3-limit", "sus2 8:9:12", fromRatios([8,9,12]), false],
+  ["3-limit", "五度堆積 4:6:9", fromRatios([4,6,9]), false],
+  ["3-limit", "四度堆積 9:12:16", fromRatios([9,12,16]), false],
+  ["3-limit", "ピタゴラス長三和音 64:81:96", fromRatios([64,81,96]), false],
+  ["3-limit", "ピタゴラス短三和音 54:64:81", fromRatios([54,64,81]), false],
+  ["3-limit", "ピタゴラスm7 54:64:81:96", fromRatios([54,64,81,96]), false],
+  ["5-limit", "長三和音 4:5:6", fromRatios([4,5,6]), false],
+  ["5-limit", "短三和音 10:12:15", fromRatios([10,12,15]), false],
+  ["5-limit", "増三和音 16:20:25", fromRatios([16,20,25]), false],
+  ["5-limit", "減三和音 45:54:64", fromRatios([45,54,64]), false],
+  ["5-limit", "M7 8:10:12:15", fromRatios([8,10,12,15]), false],
+  ["5-limit", "m7 10:12:15:18", fromRatios([10,12,15,18]), false],
+  ["5-limit", "属七（9/5型）20:25:30:36", fromRatios([20,25,30,36]), false],
+  ["5-limit", "長6 12:15:18:20", fromRatios([12,15,18,20]), false],
+  ["5-limit", "短6 30:36:45:50", fromRatios([30,36,45,50]), false],
+  ["5-limit", "add9 8:9:10:12", fromRatios([8,9,10,12]), false],
+  ["5-limit", "M9 8:9:10:12:15", fromRatios([8,9,10,12,15]), false],
+  ["5-limit", "m9 20:24:30:36:45", fromRatios([20,24,30,36,45]), false],
+  ["5-limit", "半減七 45:54:64:81", fromRatios([45,54,64,81]), false],
+  ["7-limit", "調和7th 4:5:6:7", fromRatios([4,5,6,7]), false],
+  ["7-limit", "オープン 2:3:5:7", fromRatios([2,3,5,7]), false],
+  ["7-limit", "セプティマルマイナー 6:7:9", fromRatios([6,7,9]), false],
+  ["7-limit", "セプティマルm7 12:14:18:21", fromRatios([12,14,18,21]), false],
+  ["7-limit", "サブメジャー 14:18:21", fromRatios([14,18,21]), false],
+  ["7-limit", "セプティマルsus4 14:16:21", fromRatios([14,16,21]), false],
+  ["7-limit", "属七・五度省略 4:5:7", fromRatios([4,5,7]), false],
+  ["7-limit", "半減七 5:6:7:9", fromRatios([5,6,7,9]), false],
+  ["7-limit", "減七 30:35:42:50", fromRatios([30,35,42,50]), false],
+  ["7-limit", "調和9th 8:9:10:12:14", fromRatios([8,9,10,12,14]), false],
+  ["11-limit", "11th倍音和音 8:9:10:11", fromRatios([8,9,10,11]), false],
+  ["11-limit", "長三和音+11th密集 8:10:11:12", fromRatios([8,10,11,12]), false],
+  ["11-limit", "中立三度 18:22:27", fromRatios([18,22,27]), false],
+  ["11-limit", "中立三度m7 18:22:27:33", fromRatios([18,22,27,33]), false],
+  ["11-limit", "11/8増四度 8:11:12", fromRatios([8,11,12]), false],
+  ["11-limit", "11/8+調和7th 8:11:14", fromRatios([8,11,14]), false],
+  ["11-limit", "中立二度 10:11:15", fromRatios([10,11,15]), false],
+  ["11-limit", "中立七度 6:9:11", fromRatios([6,9,11]), false],
+  ["11-limit", "11-limit三和音 11:14:18", fromRatios([11,14,18]), false],
+  ["11-limit", "セプティマル+11th 6:7:9:11", fromRatios([6,7,9,11]), false],
+  ["11-limit", "調和7th+11th 4:5:6:7:11", fromRatios([4,5,6,7,11]), false],
+  ["11-limit", "オープン 2:3:5:7:11", fromRatios([2,3,5,7,11]), false],
+  ["その他・比較", "m7(add4) 密集", fromCents([0,315.6,498,702,1017.6]), false],
+  ["その他・比較", "m7(11) オープン", fromCents([0,315.6,702,1017.6,1698]), false],
+  ["その他・比較", "aug (12平均律)", fromCents([0,400,800]), false],
+  ["その他・比較", "dim7 (12平均律)", fromCents([0,300,600,900]), false],
+  ["その他・比較", "長三和音 (12平均律)", fromCents([0,400,700]), false],
+  ["その他・比較", "半音クラスター (4音)", fromCents([0,100,200,300]), false],
+  ["その他・比較", "鐘の部分音 (ハム基準)", [1,2,2.366,3.012,4,5.48,6.72,8.14,10.86], true],
 ];
 
 /* ---- 一般的な和音の安定表: [名前, 整数比] ----
-   ルートポジションの密集配置、構成比は純正比（既存プリセットと同じ）。
-   安定度・選択肢数U・純正度Pは楽器に依存せず、音色度Tと濁り度Rだけが
-   選択中の楽器に追随する。定数は暫定値で聴感較正は未実施。 */
+   ルートポジションの密集配置、構成比は純正比。標準条件で計算する。
+   定数は暫定値で聴感較正は未実施。 */
 const COMMON_CHORDS = [
   ["長三和音 (maj)", [4,5,6]],
   ["短三和音 (min)", [10,12,15]],
@@ -277,7 +266,7 @@ const COMMON_CHORDS = [
 
 /* Node での検証用（ブラウザでは使わない） */
 if(typeof module !== "undefined" && module.exports){
-  module.exports = {INSTRUMENTS, EXAMPLES, COMMON_CHORDS, metrics, fromRatios, inharmonicity, instrumentPartials, partialTau};
+  module.exports = {INSTRUMENTS, EXAMPLES, COMMON_CHORDS, metrics, fromRatios, fromCents, spectrumScores};
 }
 
 /* ---- 色: 色相=安定度(0赤/35橙/58シアン/80青/100紫)、彩度=R_logで脱彩度 ---- */
@@ -301,6 +290,7 @@ if(typeof document !== "undefined"){
 const $ = id => document.getElementById(id);
 const dark = () => matchMedia("(prefers-color-scheme: dark)").matches;
 let current = null;
+let singleMode = false;  /* 単一音の部分音リストとして計算するか（鐘プリセット） */
 let presetMetrics = [];
 
 function drawMap(cur){
@@ -357,10 +347,12 @@ function drawSpec(freqs){
 
 function drawBars(m){
   const rows=[
-    ["純正度 P", m.p, m.p, "#0d9488"],
-    ["音色度 T", m.t, m.t, "#7c3aed"],
-    ["安定度", m.stability, m.stability, pointColor(m.stability,0)],
+    ["純正度 P", m.p, m.p.toFixed(1), "#0d9488"],
+    ["音色度 T", m.t, m.t.toFixed(1), "#7c3aed"],
+    ["安定度", m.stability, Math.round(m.stability), pointColor(m.stability,0)],
     ["選択肢数 U", Math.min(100,(m.u-1)*20), m.u.toFixed(2), "#ea580c"],
+    ["主要山数", Math.min(100,m.peaks*12.5), m.peaks, "#ea580c"],
+    ["拮抗度", m.rivalry*100, m.rivalry.toFixed(2), "#ea580c"],
     ["濁り度 R_log", Math.min(100,m.rLog*25), m.rLog.toFixed(2), "#64748b"],
     ["R_raw（上限なし）", Math.min(100,m.raw*12), m.raw.toFixed(2), "#94a3b8"],
   ];
@@ -371,28 +363,25 @@ function drawBars(m){
 }
 
 function refreshPresetMetrics(){
-  const inst = $("instrument").value;
-  presetMetrics = EXAMPLES.map(([, , f]) => metrics(f, inst));
+  presetMetrics = EXAMPLES.map(([, , f, single]) => metrics(f, single));
 }
 
-/* 一般的な和音の安定表。安定度の高い順（同点は選択肢数Uの小さい順、
-   さらに純正度Pの高い順）。音色度Tと濁り度Rは選択中の楽器に追随する。
-   行をクリックするとその和音を入力へ読み込む。 */
+/* 一般的な和音の安定表（標準条件）。安定度の高い順（同点は選択肢数Uの
+   小さい順、さらに純正度Pの高い順）。行をクリックすると入力へ読み込む。 */
 function renderStabilityTable(){
-  const inst = $("instrument").value;
   const rows = COMMON_CHORDS.map(([name, ratios], i) => ({
-    i, name, ratios, m: metrics(fromRatios(ratios), inst),
+    i, name, ratios, m: metrics(fromRatios(ratios)),
   })).sort((a,b) =>
     b.m.stability - a.m.stability || a.m.u - b.m.u || b.m.p - a.m.p);
   $("stability-body").innerHTML = rows.map(({i, name, ratios, m}, rank) =>
     `<tr data-index="${i}" title="クリックで入力へ読み込む">`+
     `<td class="num">${rank+1}</td><td>${name}</td>`+
     `<td class="num">${ratios.join(":")}</td>`+
-    `<td class="num"><span class="dot" style="background:${pointColor(m.stability,m.rLog)}"></span>${m.stability}</td>`+
+    `<td class="num"><span class="dot" style="background:${pointColor(m.stability,m.rLog)}"></span>${Math.round(m.stability)}</td>`+
     `<td class="num">${m.u.toFixed(2)}</td>`+
-    `<td class="num">${m.p}</td><td class="num">${m.t}</td>`+
+    `<td class="num">${m.peaks}</td><td class="num">${m.rivalry.toFixed(2)}</td>`+
+    `<td class="num">${m.p.toFixed(1)}</td><td class="num">${m.t.toFixed(1)}</td>`+
     `<td class="num">${m.rLog.toFixed(2)}</td></tr>`).join("");
-  $("stability-inst").textContent = INSTRUMENTS[inst].name;
 }
 
 function update(){
@@ -405,7 +394,7 @@ function update(){
   cents.sort((a,b)=>a-b);
   const freqs = fromCents(cents.map(c=>c-cents[0]));
   const instrument = $("instrument").value;
-  const m = metrics(freqs, instrument);
+  const m = metrics(freqs, singleMode);
   current = {freqs, m, instrument};
   drawBars(m); drawMap(m); drawSpec(freqs);
 }
@@ -433,25 +422,28 @@ sel.onchange=()=>{
   /* プリセットは音の並びだけを変える。楽器はユーザーの選択を保つ
      （以前は推奨楽器へ強制的に戻り、サウンドフォント楽器を選んでも
      プリセット選択で標準・純音へ戻ってしまっていた）。 */
-  const [, ,f]=EXAMPLES[sel.value];
+  const [, ,f,single]=EXAMPLES[sel.value];
+  singleMode = !!single;
   $("cents").value=toCents(f).join(", ");
   $("ratios").value="";
   update();
 };
-$("cents").oninput=update;
-instSel.onchange=()=>{ refreshPresetMetrics(); renderStabilityTable(); update(); };
+$("cents").oninput=()=>{ singleMode=false; update(); };
+instSel.onchange=()=>{ update(); };  /* 楽器は試聴のみ。指標は標準条件 */
 $("stability-body").addEventListener("click", e=>{
   const tr = e.target.closest("tr[data-index]");
   if(!tr) return;
   const [, ratios] = COMMON_CHORDS[Number(tr.dataset.index)];
   $("cents").value = toCents(fromRatios(ratios)).join(", ");
   $("ratios").value = ratios.join(",");
+  singleMode = false;
   sel.selectedIndex = -1;
   update();
 });
 $("ratios").oninput=()=>{
   const r=$("ratios").value.split(/[,\s:]+/).filter(s=>s!=="").map(Number);
   if(r.length>=2 && r.every(x=>x>0)){
+    singleMode = false;
     $("cents").value=toCents(fromRatios(r)).join(", "); update();
   }
 };
@@ -466,8 +458,8 @@ $("ratios").oninput=()=>{
      ブラウザキャッシュに任せる。必要な音だけデコードする。
    - 純正比・微分音は最寄りの半音サンプルを playbackRate で
      正確な周波数へ寄せて鳴らす（最大で半音の半分のピッチシフト）。
-   - 標準（1–3倍音）と純音は参照用のため従来どおり正弦合成。
-   - 4パラメータ指標は従来の物理モデル部分音列のまま（§5.1）。
+   - 標準（1–6倍音）と純音は参照用のため正弦合成。
+   - 4パラメータ指標は標準条件（C4、第1〜第6倍音）で計算し、
      試聴サンプルの実スペクトルとは一致しない近似である。 */
 const SF_BASE = "https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/";
 const SF_PROGRAMS = {
@@ -574,8 +566,9 @@ function playReference(instrument, freqs, t0){
   voiceGain.connect(master);
   const dur = 2.4;
   const parts = [];
+  const refPartials = instrument === "sine" ? [[1,1]] : PARTIALS;
   for(const f of freqs)
-    for(const [ratio, amp] of instrumentPartials(instrument, F_BASE * f))
+    for(const [ratio, amp] of refPartials)
       parts.push([F_BASE * f * ratio, amp]);
   const power = parts.reduce((s,[,a])=>s+a*a, 0);
   const ampSum = parts.reduce((s,[,a])=>s+a, 0);
