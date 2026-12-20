@@ -363,69 +363,316 @@ $("ratios").oninput=()=>{
     $("cents").value=toCents(fromRatios(r)).join(", "); update();
   }
 };
-let audio=null, noiseBuffer=null;
+/* ---- 試聴エンジン（指標計算には影響しない） ----
+   音割れ対策:
+   - 音量は部分音のピーク和ではなく総パワー（RMS）で正規化する。
+     旧方式は楽器間でRMSが約10dBばらつき、静かな楽器に合わせて
+     音量を上げると別の楽器で割れる原因になっていた。
+   - 同時に最悪ピーク（全部分音の振幅和）が上限を超えないよう
+     ゲインに天井を掛け、最終段にソフトクリップ・リミッター
+     （0.75以下は素通し、それ以上だけ滑らかに圧縮）を置く。
+   - 再生を重ねたら前の音を短くフェードして止める（重ね再生で
+     ピークが積み上がって割れるのを防ぐ）。
+   生楽器らしさ（いずれも試聴のみ）:
+   - アタックは直線ではなく上げコサイン形。持続音は部分音ごとに
+     立ち上がり速度を変え（管・弓は高次ほど遅く明るさが開く、
+     トランペットは逆に高次が先に立って少し落ち着く）。
+   - 減衰音は二重減衰（速い初期減衰＋遅い尾）。ピアノは複弦の
+     微小デチューン、鐘はモードの二重化によるうなり（ビート）。
+   - 持続音には遅れて入るビブラート（音ごとに速度・深さ・位相を
+     少しずらす）と、息・弓の揺らぎに相当する緩い振幅変動。
+   - ノイズは帯域通過後の実効RMSが楽器ごとの目標比になるよう
+     逆算して入れる（旧方式は実効-33dB程度でほぼ聞こえなかった）。
+   - 部分音の初期位相をばらしてピークの重なりとクリックを抑え、
+     音高に応じた軽いステレオ配置と、生成インパルス応答による
+     小さな部屋の残響を薄く足す（無響室の直接音だけにしない）。 */
+const PLAYBACK = {
+  standard: {reverb:0.08},
+  sine:     {reverb:0.08},
+  piano:    {reverb:0.16, doubletCents:2.2, doubleDecay:0.55, noiseDb:-23},
+  organ:    {reverb:0.22, detuneCents:1.5, tremulant:[5.5,0.035], noiseDb:-19},
+  strings:  {reverb:0.16, detuneCents:1.5, vibrato:[5.2,16,0.35], fluct:0.04, noiseDb:-23},
+  flute:    {reverb:0.14, vibrato:[5.0,12,0.25], fluct:0.03, noiseDb:-19},
+  clarinet: {reverb:0.13, vibrato:[4.8,4,0.5], fluct:0.02, noiseDb:-27},
+  trumpet:  {reverb:0.15, vibrato:[5.5,7,0.4], fluct:0.02, noiseDb:-29, brightAttack:true},
+  guitar:   {reverb:0.13, doubleDecay:0.5, noiseDb:-21},
+  marimba:  {reverb:0.12, doubleDecay:0.35, noiseDb:-19},
+  bell:     {reverb:0.20, doubletBeatHz:1.2, doubleDecay:0.25, noiseDb:-21},
+};
+const TARGET_RMS = 0.10;      /* 楽器・構成音数によらず揃える実効音量 */
+const PEAK_CEILING = 0.85;    /* 最悪ピーク（振幅和）の上限 */
+let audio=null, master=null, reverbSend=null, noiseBuffer=null;
+let activeVoices=[];
+
+function makeMaster(){
+  /* ソフトクリップ・リミッター: |x|<=0.75 は恒等、それ以上は
+     0.98へ漸近する滑らかな圧縮。DynamicsCompressorは自動
+     メイクアップゲインで音量が持ち上がるため使わない。 */
+  const shaper = audio.createWaveShaper();
+  const curve = new Float32Array(1025);
+  for(let i=0;i<curve.length;i++){
+    const x = i/(curve.length-1)*2-1, ax = Math.abs(x);
+    curve[i] = ax <= 0.75 ? x
+      : Math.sign(x)*(0.75 + 0.23*Math.tanh((ax-0.75)/0.23));
+  }
+  shaper.curve = curve; shaper.oversample = "2x";
+  shaper.connect(audio.destination);
+  master = audio.createGain(); master.gain.value = 1;
+  master.connect(shaper);
+  /* 小さな部屋の残響: 指数減衰ノイズのステレオIR（左右非相関、
+     高域は一極ローパスで丸める）。エネルギーを1に正規化する。 */
+  const irDur = 1.6, irLen = Math.floor(audio.sampleRate*irDur);
+  const ir = audio.createBuffer(2, irLen, audio.sampleRate);
+  for(let ch=0; ch<2; ch++){
+    const d = ir.getChannelData(ch);
+    let lp = 0, energy = 0;
+    for(let i=0;i<irLen;i++){
+      const t = i/audio.sampleRate;
+      const a = 1 - Math.exp(-2*Math.PI*4500/audio.sampleRate);
+      lp += a*((Math.random()*2-1) - lp);
+      d[i] = lp * Math.exp(-3.2*t/irDur) * (1-Math.exp(-t/0.004));
+      energy += d[i]*d[i];
+    }
+    const s = 1/Math.sqrt(energy);
+    for(let i=0;i<irLen;i++) d[i] *= s;
+  }
+  const conv = audio.createConvolver(); conv.buffer = ir;
+  const preDelay = audio.createDelay(0.1); preDelay.delayTime.value = 0.02;
+  reverbSend = audio.createGain(); reverbSend.gain.value = 1;
+  reverbSend.connect(preDelay); preDelay.connect(conv); conv.connect(master);
+}
+/* 帯域通過フィルタに白色ノイズを通したときのRMS利得（数値積分）。
+   ノイズ音量を「聞こえる実効比」で指定するために使う。 */
+function bandpassRmsGain(center, q){
+  const fs = audio.sampleRate, w0 = 2*Math.PI*center/fs;
+  const alpha = Math.sin(w0)/(2*q), cos = Math.cos(w0);
+  const b0 = alpha/(1+alpha), b2 = -alpha/(1+alpha);
+  const a1 = -2*cos/(1+alpha), a2 = (1-alpha)/(1+alpha);
+  let sum = 0; const N = 1024;
+  for(let i=0;i<N;i++){
+    const w = Math.PI*i/N;
+    const nr = b0 + b2*Math.cos(2*w), ni = -b2*Math.sin(2*w);
+    const dr = 1 + a1*Math.cos(w) + a2*Math.cos(2*w);
+    const di = -(a1*Math.sin(w) + a2*Math.sin(2*w));
+    sum += (nr*nr+ni*ni)/(dr*dr+di*di);
+  }
+  return Math.sqrt(sum/N);
+}
+function stopActiveVoices(now){
+  for(const v of activeVoices){
+    try{
+      v.gain.gain.cancelScheduledValues(now);
+      v.gain.gain.setTargetAtTime(0, now, 0.012);
+      for(const n of v.nodes) n.stop(now + 0.08);
+    }catch(e){ /* 既に停止済み */ }
+  }
+  activeVoices = [];
+}
+/* 部分音1本の音量包絡 level(t)（0..1前後）。アタックは上げコサイン、
+   持続音は明るさの開き＋落ち着き、減衰音は二重減衰＋末尾フェード。 */
+function partialEnvelope(inst, pb, hz, ratio, dur){
+  const env = inst.env;
+  const tau = partialTau(inst, hz);
+  const oct = Math.max(0, Math.log2(Math.max(1, ratio)));
+  let attack = env.attack;
+  if(tau == null){
+    attack *= pb.brightAttack ? Math.max(0.45, 1-0.16*oct)
+                               : 1 + 0.55*Math.min(2.5, oct);
+  }else{
+    attack *= Math.max(0.6, 1-0.1*oct);
+  }
+  const over = tau != null ? 0
+    : pb.brightAttack ? 0.10+0.05*Math.min(3,oct)
+    : 0.04;
+  const w = pb.doubleDecay ?? 0.4;
+  const fade = Math.min(0.5, dur*0.15);
+  return t => {
+    if(t <= 0) return 0;
+    let level;
+    if(t < attack){
+      level = 0.5 - 0.5*Math.cos(Math.PI*t/attack);
+      if(tau != null) level *= w + (1-w); /* 減衰はアタック後に効かせる */
+    }else if(tau != null){
+      const dt = t - attack;
+      level = w*Math.exp(-dt/(tau*0.30)) + (1-w)*Math.exp(-dt/(tau*1.35));
+    }else{
+      const rel = env.release || 0.25;
+      level = 1 + over*Math.exp(-(t-attack)/0.18);
+      if(t > dur - rel){
+        const u = Math.min(1, (t-(dur-rel))/rel);
+        level *= 0.5 + 0.5*Math.cos(Math.PI*u);
+      }
+    }
+    if(tau != null && t > dur - fade){
+      const u = Math.min(1, (t-(dur-fade))/fade);
+      level *= 0.5 + 0.5*Math.cos(Math.PI*u);
+    }
+    return Math.max(0, level);
+  };
+}
+function scheduleEnvelope(param, levelFn, t0, dur, peak){
+  /* 区間ごとに分けてサンプリングする（アタックの分解能を保つ） */
+  const bounds = [0, Math.min(0.06,dur), Math.min(0.6,dur), dur]
+    .filter((v,i,a)=>i===0 || v>a[i-1]);
+  param.setValueAtTime(0, t0);
+  for(let s=0;s<bounds.length-1;s++){
+    const a=bounds[s], b=bounds[s+1], n=96;
+    const curve = new Float32Array(n);
+    for(let i=0;i<n;i++) curve[i] = peak*levelFn(a+(b-a)*i/(n-1));
+    param.setValueCurveAtTime(curve, t0+a, b-a);
+  }
+}
 $("play").onclick=()=>{
   if(!current) return;
   audio = audio || new (window.AudioContext||window.webkitAudioContext)();
   if(audio.state === "suspended") audio.resume();
+  if(!master) makeMaster();
+  const now = audio.currentTime;
+  stopActiveVoices(now);           /* 重ね再生で割れないように前を止める */
   const inst = INSTRUMENTS[current.instrument];
+  const pb = PLAYBACK[current.instrument] || {};
   const env = inst.env;
-  const dur = env.dur ?? (env.attack + 2.2 + (env.release || 0.25));
-  const t0 = audio.currentTime;
-  /* 構成音ごとにフィルター共振（絶対周波数）を通した部分音列を作る */
-  const notes = current.freqs.map(f => instrumentPartials(current.instrument, F_BASE * f));
-  const ampSum = Math.max(...notes.map(p => p.reduce((s,[,a])=>s+a, 0)));
-  const peak = 0.5 / (current.freqs.length * ampSum);
-  current.freqs.forEach((f, j) => {
-    for(const [ratio, amp] of notes[j]){
-      const hz = F_BASE * f * ratio;
-      const o = audio.createOscillator();
-      o.type = "sine"; o.frequency.value = hz;
-      const og = audio.createGain();
-      const level = peak * amp;
-      og.gain.setValueAtTime(0, t0);
-      og.gain.linearRampToValueAtTime(level, t0 + env.attack);
-      const tau = partialTau(inst, hz);  /* 高い部分音ほど速く減衰 */
-      if(tau != null){
-        og.gain.setTargetAtTime(0, t0 + env.attack, tau);
+  const dur = env.dur ?? (env.attack + 2.6 + (env.release || 0.25));
+  const t0 = now + 0.08;           /* 位相ずらしの先行開始に使う余白 */
+  const nodes = [];
+  const voiceGain = audio.createGain(); voiceGain.gain.value = 1;
+  voiceGain.connect(master);
+  const wet = audio.createGain(); wet.gain.value = pb.reverb ?? 0.1;
+  voiceGain.connect(wet); wet.connect(reverbSend);
+
+  /* 構成音ごとの部分音列。ピアノ複弦・鐘モード二重化は振幅を
+     1/sqrt(2)ずつに分けて総パワーを変えない。 */
+  const notes = current.freqs.map(f => {
+    const f0 = F_BASE*f, list = [];
+    for(const [ratio, amp] of instrumentPartials(current.instrument, f0)){
+      const hz = f0*ratio;
+      if(pb.doubletCents){
+        for(const s of [-1,1])
+          list.push({hz, ratio, amp:amp/Math.SQRT2, detune:s*pb.doubletCents/2});
+      }else if(pb.doubletBeatHz){
+        const beat = pb.doubletBeatHz*(0.6+0.8*Math.random());
+        list.push({hz, ratio, amp:amp/Math.SQRT2, detune:0});
+        list.push({hz:hz+beat, ratio, amp:amp/Math.SQRT2, detune:0});
       }else{
-        const rel = env.release || 0.25;
-        og.gain.setValueAtTime(level, t0 + dur - rel);
-        og.gain.linearRampToValueAtTime(0, t0 + dur);
+        list.push({hz, ratio, amp, detune:0});
       }
-      o.connect(og); og.connect(audio.destination);
-      o.start(t0); o.stop(t0 + dur + 0.1);
+    }
+    return {f0, list};
+  });
+  const totalPower = notes.flatMap(n=>n.list).reduce((s,p)=>s+p.amp*p.amp, 0);
+  const sumAmp = notes.flatMap(n=>n.list).reduce((s,p)=>s+Math.abs(p.amp), 0);
+  const gain = Math.min(TARGET_RMS/Math.sqrt(totalPower/2), PEAK_CEILING/sumAmp);
+  const toneRms = gain*Math.sqrt(totalPower/2);
+
+  notes.forEach((note, j) => {
+    const noteGain = audio.createGain(); noteGain.gain.value = 1;
+    let out = noteGain;
+    if(audio.createStereoPanner){
+      const pan = audio.createStereoPanner();
+      /* 低い音を左、高い音を右へ軽く配置（ピアノの鍵盤方向） */
+      pan.pan.value = Math.max(-0.35, Math.min(0.35,
+        0.22*Math.log2(note.f0/F_BASE)));
+      noteGain.connect(pan); out = pan;
+    }
+    out.connect(voiceGain);
+    const noteDetune = pb.detuneCents ? (Math.random()*2-1)*pb.detuneCents : 0;
+    /* ビブラート: 遅れて入り、音ごとに速度・深さ・位相をずらす */
+    let vibratoGain = null;
+    if(pb.vibrato){
+      const [rate, depth, delay] = pb.vibrato;
+      const lfo = audio.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.value = rate*(0.92+0.16*Math.random());
+      vibratoGain = audio.createGain();
+      const d = depth*(0.85+0.3*Math.random());
+      vibratoGain.gain.setValueAtTime(0, t0);
+      const ramp = 0.6, curve = new Float32Array(32);
+      for(let i=0;i<32;i++)
+        curve[i] = d*(0.5-0.5*Math.cos(Math.PI*i/31));
+      vibratoGain.gain.setValueCurveAtTime(curve, t0+delay, ramp);
+      lfo.connect(vibratoGain);
+      lfo.start(t0 - Math.random()/lfo.frequency.value);
+      lfo.stop(t0+dur+0.1); nodes.push(lfo);
+    }
+    /* 息・弓の揺らぎ／オルガンのトレムラント */
+    const fluct = pb.tremulant ? pb.tremulant[1] : (pb.fluct || 0);
+    if(fluct){
+      const lfo = audio.createOscillator(); lfo.type = "sine";
+      lfo.frequency.value = pb.tremulant ? pb.tremulant[0]
+                                         : 0.13+0.24*Math.random();
+      const fg = audio.createGain(); fg.gain.value = fluct;
+      lfo.connect(fg); fg.connect(noteGain.gain);
+      lfo.start(t0 - Math.random()/lfo.frequency.value);
+      lfo.stop(t0+dur+0.1); nodes.push(lfo);
+    }
+    for(const p of note.list){
+      const o = audio.createOscillator();
+      o.type = "sine"; o.frequency.value = p.hz;
+      o.detune.value = noteDetune + p.detune;
+      if(vibratoGain) vibratoGain.connect(o.detune);
+      const og = audio.createGain();
+      scheduleEnvelope(og.gain,
+        partialEnvelope(inst, pb, p.hz, p.ratio, dur),
+        t0, dur, gain*p.amp);
+      o.connect(og); og.connect(noteGain);
+      /* 初期位相をばらす: 先行開始して包絡が開く時点の位相をずらす */
+      const phase = Math.random()*2*Math.PI;
+      o.start(Math.max(now, t0 - phase/(2*Math.PI*p.hz)));
+      o.stop(t0+dur+0.1); nodes.push(o);
     }
   });
-  /* ノイズ成分（息・弓・打撃）。指標計算には入れず試聴のみ */
-  if(inst.noise){
-    const [level, center, q, mode] = inst.noise;
+
+  /* ノイズ成分（息・弓・打撃）。帯域通過後の実効RMSが
+     トーンRMS比で目標値になるよう逆算する。指標には入れない。 */
+  if(inst.noise && pb.noiseDb != null){
+    const [, center, q, mode] = inst.noise;
     if(!noiseBuffer){
-      noiseBuffer = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
+      noiseBuffer = audio.createBuffer(1, audio.sampleRate*2, audio.sampleRate);
       const ch = noiseBuffer.getChannelData(0);
-      for(let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+      for(let i=0;i<ch.length;i++) ch[i] = Math.random()*2-1;
     }
     const src = audio.createBufferSource();
     src.buffer = noiseBuffer; src.loop = true;
     const bp = audio.createBiquadFilter();
     bp.type = "bandpass"; bp.frequency.value = center; bp.Q.value = q;
+    const targetRms = toneRms*Math.pow(10, pb.noiseDb/20);
+    const nLevel = targetRms/(0.577*bandpassRmsGain(center, q));
     const ng = audio.createGain();
-    const nLevel = level * 0.4 / Math.sqrt(current.freqs.length);
     ng.gain.setValueAtTime(0, t0);
     if(mode === "attack"){
-      ng.gain.linearRampToValueAtTime(nLevel, t0 + 0.005);
-      ng.gain.setTargetAtTime(0, t0 + 0.005, 0.06);
-      src.stop(t0 + 0.6);
+      const curve = new Float32Array(64);
+      for(let i=0;i<64;i++){
+        const t = 0.5*i/63;
+        curve[i] = nLevel*(0.5-0.5*Math.cos(Math.PI*Math.min(1,t/0.004)))
+                   *Math.exp(-t/0.07);
+      }
+      ng.gain.setValueCurveAtTime(curve, t0, 0.5);
+      src.stop(t0+0.55);
     }else{
-      ng.gain.linearRampToValueAtTime(nLevel, t0 + env.attack);
       const rel = env.release || 0.25;
-      ng.gain.setValueAtTime(nLevel, t0 + dur - rel);
-      ng.gain.linearRampToValueAtTime(0, t0 + dur);
-      src.stop(t0 + dur + 0.1);
+      const curve = new Float32Array(128);
+      for(let i=0;i<128;i++){
+        const t = dur*i/127;
+        let v = 0.5-0.5*Math.cos(Math.PI*Math.min(1,t/(env.attack*1.5)));
+        if(t > dur-rel)
+          v *= 0.5+0.5*Math.cos(Math.PI*Math.min(1,(t-(dur-rel))/rel));
+        curve[i] = nLevel*v;
+      }
+      ng.gain.setValueCurveAtTime(curve, t0, dur);
+      /* 息ノイズはビブラートに合わせて揺れる */
+      if(pb.vibrato){
+        const lfo = audio.createOscillator(); lfo.type = "sine";
+        lfo.frequency.value = pb.vibrato[0];
+        const lg = audio.createGain(); lg.gain.value = nLevel*0.25;
+        lfo.connect(lg); lg.connect(ng.gain);
+        lfo.start(t0); lfo.stop(t0+dur+0.1); nodes.push(lfo);
+      }
+      src.stop(t0+dur+0.1);
     }
-    src.connect(bp); bp.connect(ng); ng.connect(audio.destination);
-    src.start(t0);
+    src.connect(bp); bp.connect(ng); ng.connect(voiceGain);
+    src.start(t0); nodes.push(src);
   }
+  activeVoices.push({gain:voiceGain, nodes});
 };
 refreshPresetMetrics();
 sel.value=10; sel.onchange();  /* 長三和音 4:5:6 */
