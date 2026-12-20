@@ -1,56 +1,81 @@
 "use strict";
 const F_BASE = 261.63;
 
-/* ---- 楽器の音色 = 部分音列 [[周波数比, 振幅], ...] ----
-   Python参照実装 calc_4params.py と同一の定義。各楽器の典型的な
-   倍音構成の近似であり、実測値ではない。env は試聴用エンベロープ
-   （attack 秒、tau = 減衰の時定数。null なら持続音、dur = 全長 秒）。 */
-const pianoPartials = () => {
-  const p = [];
-  for(let n = 1; n <= 8; n++)
-    p.push([n * Math.sqrt(1 + 0.0004 * n * n), 1 / Math.pow(n, 1.3)]);
-  return p;
-};
-const harm = amps => amps.map((a, i) => [i + 1, a]);
+/* ---- 楽器モデル（ソース・フィルター） ----
+   Python参照実装 calc_4params.py と同一の定義・計算式。
+   部分音振幅 a_n = S(n) * H(f_n)。S=音源スペクトル（傾斜 alpha、
+   偶数倍音抑制 even、励振位置の櫛形特性 comb_beta、弦の非調和性
+   inharmonic_B、固有モード modes）、H=フィルター伝達（絶対周波数の
+   共振 formants [Hz,利得,幅oct,音高追随]、低域/高域通過）。
+   env は時間特性（tau0=null は持続音、部分音ごとの減衰
+   tau(f)=tau0/(1+(f/tau_ref)^tau_gamma)）、noise は
+   [レベル,中心Hz,Q,"attack"|"sustain"] で試聴のみに使う。
+   パラメータは典型的な物理特性の近似であり、実測値ではない。 */
 const INSTRUMENTS = {
-  standard: {name:"標準（1–3倍音）", partials:[[1,1],[2,1/2],[3,1/3]],
-             env:{attack:0.03, tau:null, dur:2.4}},
-  sine:     {name:"純音（サイン波）", partials:[[1,1]],
-             env:{attack:0.03, tau:null, dur:2.4}},
-  piano:    {name:"ピアノ", partials:pianoPartials(),
-             env:{attack:0.005, tau:0.9, dur:3.5}},
-  organ:    {name:"オルガン", partials:harm([1,0.7,0.45,0.3,0.18,0.12,0.07,0.05]),
-             env:{attack:0.05, tau:null, dur:2.4}},
-  strings:  {name:"弦楽器（弓）",
-             partials:Array.from({length:10},(_,i)=>[i+1, 1/(i+1)]),
-             env:{attack:0.25, tau:null, dur:2.8}},
-  flute:    {name:"フルート", partials:[[1,1],[2,0.35],[3,0.1],[4,0.03]],
-             env:{attack:0.08, tau:null, dur:2.4}},
-  clarinet: {name:"クラリネット", partials:[1,3,5,7,9].map(n=>[n, 1/n]),
-             env:{attack:0.06, tau:null, dur:2.4}},
-  trumpet:  {name:"トランペット", partials:harm([0.6,0.85,1,0.9,0.65,0.45,0.3,0.18]),
-             env:{attack:0.04, tau:null, dur:2.4}},
-  guitar:   {name:"ギター（撥弦）",
-             partials:Array.from({length:8},(_,i)=>[i+1, 1/Math.pow(i+1,1.6)]),
-             env:{attack:0.005, tau:0.5, dur:2.5}},
-  marimba:  {name:"マリンバ", partials:[[1,1],[3.9,0.4],[9.8,0.15]],
-             env:{attack:0.003, tau:0.35, dur:2.0}},
-  bell:     {name:"鐘（非整数倍音）", partials:[[1,1],[2.756,0.6],[5.404,0.4],[8.933,0.25]],
-             env:{attack:0.003, tau:1.8, dur:5.0}},
+  standard: {"name": "標準（1–3倍音）", "kind": "reference", "partials": [[1, 1], [2, 0.5], [3, 0.3333333333333333]], "env": {"attack": 0.03, "tau0": null, "release": 0.3}, "noise": null, "sourceDesc": "参照用（物理楽器ではない）", "filterDesc": "なし"},
+  sine: {"name": "純音（サイン波）", "kind": "reference", "partials": [[1, 1]], "env": {"attack": 0.03, "tau0": null, "release": 0.3}, "noise": null, "sourceDesc": "単一正弦波", "filterDesc": "なし"},
+  piano: {"name": "ピアノ", "kind": "harmonic", "alpha": 0.85, "comb_beta": 0.125, "inharmonic_B": 0.0004, "max_n": 14, "formants": [[250, 0.8, 0.7, 0], [1200, 0.3, 0.8, 0]], "lowpass": [3000, 2], "env": {"attack": 0.004, "tau0": 2.4, "tau_ref": 900, "tau_gamma": 1.0, "dur": 4.5}, "noise": [0.04, 400, 0.8, "attack"], "sourceDesc": "打弦。打弦位置1/8の櫛形特性と弦の非調和性", "filterDesc": "響板の共振＋ハンマーフェルトの低域通過"},
+  organ: {"name": "オルガン", "kind": "harmonic", "alpha": 1.15, "max_n": 12, "formants": [[500, 0.25, 0.7, 0]], "lowpass": [6000, 1], "env": {"attack": 0.045, "tau0": null, "release": 0.25}, "noise": [0.05, 3000, 0.6, "attack"], "sourceDesc": "フルーパイプのジェット励振（プリンシパル管）", "filterDesc": "管体共振が倍音列を選択。発音時のチフ（息ノイズ）"},
+  strings: {"name": "弦楽器（弓）", "kind": "harmonic", "alpha": 1.05, "max_n": 16, "formants": [[270, 0.9, 0.35, 0], [550, 0.7, 0.4, 0], [2500, 1.2, 0.5, 0]], "lowpass": [8000, 1], "env": {"attack": 0.18, "tau0": null, "release": 0.35}, "noise": [0.02, 3500, 0.6, "sustain"], "sourceDesc": "擦弦。駒にかかる力はのこぎり波状（1/n）", "filterDesc": "胴の共振（空気・板）と駒の丘（約2.5kHz）＋弓ノイズ"},
+  flute: {"name": "フルート", "kind": "harmonic", "alpha": 1.9, "max_n": 8, "formants": [], "lowpass": [3000, 1], "env": {"attack": 0.06, "tau0": null, "release": 0.2}, "noise": [0.06, 1800, 0.7, "sustain"], "sourceDesc": "エアジェット。基音が支配的で倍音は弱い", "filterDesc": "開管共振＋息ノイズ"},
+  clarinet: {"name": "クラリネット", "kind": "harmonic", "alpha": 1.0, "even": 0.06, "max_n": 13, "formants": [[1500, 0.6, 0.6, 0]], "lowpass": [5000, 1], "env": {"attack": 0.05, "tau0": null, "release": 0.2}, "noise": [0.015, 2500, 0.8, "sustain"], "sourceDesc": "シングルリードの周期パルス", "filterDesc": "閉管（円筒管）のため奇数倍音が支配的。約1.5kHzに共振域"},
+  trumpet: {"name": "トランペット", "kind": "harmonic", "alpha": 1.0, "max_n": 14, "formants": [[1400, 0.4, 0.6, 0]], "lowpass": [2800, 2], "highpass": [900, 2], "env": {"attack": 0.03, "tau0": null, "release": 0.2}, "noise": [0.01, 2500, 0.8, "sustain"], "sourceDesc": "唇の振動（バズ）", "filterDesc": "ベルの放射効率が低音で落ち、基音より2–5倍音が強い"},
+  guitar: {"name": "ギター（撥弦）", "kind": "harmonic", "alpha": 1.6, "comb_beta": 0.18, "max_n": 12, "formants": [[100, 0.8, 0.4, 0], [200, 0.9, 0.4, 0], [450, 0.5, 0.5, 0]], "lowpass": [5000, 1], "env": {"attack": 0.004, "tau0": 1.3, "tau_ref": 700, "tau_gamma": 1.0, "dur": 3.0}, "noise": [0.03, 2500, 0.8, "attack"], "sourceDesc": "撥弦。三角波状の初期変位（1/n^2寄り）と撥弦位置の櫛形特性", "filterDesc": "胴の空気共振・表板共振"},
+  marimba: {"name": "マリンバ", "kind": "modes", "modes": [1, 3.92, 9.24], "alpha": 0.5, "formants": [[1, 1.5, 0.3, 1]], "lowpass": [2500, 2], "env": {"attack": 0.003, "tau0": 0.9, "tau_ref": 600, "tau_gamma": 1.2, "dur": 2.5}, "noise": [0.05, 800, 0.8, "attack"], "sourceDesc": "棒の固有モード（1 : 3.92 : 9.24 に調律）へのマレット打撃", "filterDesc": "基音に同調した共鳴管が基音だけを増幅"},
+  bell: {"name": "鐘（非整数倍音）", "kind": "modes", "modes": [0.5, 1, 1.183, 1.506, 2, 2.74, 3.36, 4.07, 5.43], "alpha": 1.0, "formants": [], "lowpass": [900, 2], "highpass": [300, 2], "env": {"attack": 0.003, "tau0": 4.5, "tau_ref": 500, "tau_gamma": 1.0, "dur": 6.0}, "noise": [0.06, 2500, 0.7, "attack"], "sourceDesc": "鐘体の固有モード（ハム・プライム・ティアス・クイント・ノミナル…）", "filterDesc": "打撃の低域通過＋放射の高域通過。ハムが最も長く残る"},
 };
-/* 楽器間で総パワーを揃える正規化（標準のパワーが基準） */
 const POWER_REF = INSTRUMENTS.standard.partials.reduce((s,[,a])=>s+a*a, 0);
-for(const inst of Object.values(INSTRUMENTS)){
-  const scale = Math.sqrt(POWER_REF /
-    inst.partials.reduce((s,[,a])=>s+a*a, 0));
-  inst.partials = inst.partials.map(([r,a])=>[r, a*scale]);
+function filterGain(inst, f, f0){
+  let h = 1;
+  for(const [freq, gain, width, track] of inst.formants || []){
+    const fc = track ? freq * f0 : freq;
+    h += gain * Math.exp(-0.5 * Math.pow(Math.log2(f / fc) / width, 2));
+  }
+  if(inst.lowpass){
+    const [fc, order] = inst.lowpass;
+    h /= Math.sqrt(1 + Math.pow(f / fc, 2 * order));
+  }
+  if(inst.highpass){
+    const [fc, order] = inst.highpass;
+    h /= Math.sqrt(1 + Math.pow(fc / f, 2 * order));
+  }
+  return h;
+}
+function instrumentPartials(key, f0 = F_BASE){
+  const inst = INSTRUMENTS[key];
+  let raw;
+  if(inst.kind === "reference"){
+    raw = inst.partials.map(([r,a]) => [r,a]);
+  }else if(inst.kind === "modes"){
+    raw = inst.modes.map(ratio =>
+      [ratio, Math.pow(ratio, -inst.alpha) * filterGain(inst, f0 * ratio, f0)]);
+  }else{
+    raw = [];
+    for(let n = 1; n <= inst.max_n; n++){
+      const ratio = n * Math.sqrt(1 + (inst.inharmonic_B || 0) * n * n);
+      const f = f0 * ratio;
+      if(f > 14000) break;
+      let amp = Math.pow(n, -inst.alpha);
+      if(n % 2 === 0) amp *= (inst.even ?? 1);
+      if(inst.comb_beta) amp *= Math.abs(Math.sin(Math.PI * n * inst.comb_beta));
+      amp *= filterGain(inst, f, f0);
+      raw.push([ratio, amp]);
+    }
+  }
+  const scale = Math.sqrt(POWER_REF / raw.reduce((s,[,a])=>s+a*a, 0));
+  return raw.map(([r,a]) => [r, a * scale]);
+}
+function partialTau(inst, f){
+  const env = inst.env;
+  if(env.tau0 == null) return null;
+  return env.tau0 / (1 + Math.pow(f / env.tau_ref, env.tau_gamma));
 }
 function inharmonicity(partials){
   const totalAmp = partials.reduce((s,[,a])=>s+a, 0);
   let dev = 0;
   for(const [ratio, amp] of partials){
-    const nj = Math.max(1, Math.round(ratio));
-    dev += amp * Math.abs(1200 * Math.log2(ratio / nj));
+    const grid = Math.max(1, Math.round(ratio * 2)) / 2;
+    dev += amp * Math.abs(1200 * Math.log2(ratio / grid));
   }
   return dev / totalAmp;
 }
@@ -77,13 +102,13 @@ function timbre(freqs, instrument){
   const s = 1 - Math.exp(-0.7 * span * span);
   const jump = Math.min(1, Math.log2(freqs[1] / freqs[0]));
   let raw = 0.65 * s + 0.35 * jump;
-  raw *= Math.exp(-0.002 * inharmonicity(INSTRUMENTS[instrument].partials));
+  raw *= Math.exp(-0.002 * inharmonicity(instrumentPartials(instrument)));
   return Math.min(99, Math.round(raw * 100));
 }
 function roughness(freqs, instrument){
   const partials = [];
   freqs.forEach((f, j) => {
-    for(const [ratio, amp] of INSTRUMENTS[instrument].partials)
+    for(const [ratio, amp] of instrumentPartials(instrument, F_BASE * f))
       partials.push([j, F_BASE * f * ratio, amp]);
   });
   let total = 0;
@@ -192,12 +217,12 @@ const EXAMPLES = [
   ["その他・比較", "dim7 (12平均律)", fromCents([0,300,600,900]), "standard"],
   ["その他・比較", "長三和音 (12平均律)", fromCents([0,400,700]), "standard"],
   ["その他・比較", "半音クラスター (4音)", fromCents([0,100,200,300]), "standard"],
-  ["その他・比較", "鐘・金属音 (非整数倍音)", [1,2.756,5.404,8.933], "bell"],
+  ["その他・比較", "鐘の部分音 (ハム基準)", [1,2,2.366,3.012,4,5.48,6.72,8.14,10.86], "sine"],
 ];
 
 /* Node での検証用（ブラウザでは使わない） */
 if(typeof module !== "undefined" && module.exports){
-  module.exports = {INSTRUMENTS, EXAMPLES, metrics, fromRatios, inharmonicity};
+  module.exports = {INSTRUMENTS, EXAMPLES, metrics, fromRatios, inharmonicity, instrumentPartials, partialTau};
 }
 
 /* ---- 色: 色相=安定度(0赤/35橙/58シアン/80青/100紫)、彩度=R_logで脱彩度 ---- */
@@ -338,34 +363,68 @@ $("ratios").oninput=()=>{
     $("cents").value=toCents(fromRatios(r)).join(", "); update();
   }
 };
-let audio=null;
+let audio=null, noiseBuffer=null;
 $("play").onclick=()=>{
   if(!current) return;
   audio = audio || new (window.AudioContext||window.webkitAudioContext)();
   if(audio.state === "suspended") audio.resume();
   const inst = INSTRUMENTS[current.instrument];
-  const {attack, tau, dur} = inst.env;
-  const t0=audio.currentTime;
-  const ampSum = inst.partials.reduce((s,[,a])=>s+a, 0);
+  const env = inst.env;
+  const dur = env.dur ?? (env.attack + 2.2 + (env.release || 0.25));
+  const t0 = audio.currentTime;
+  /* 構成音ごとにフィルター共振（絶対周波数）を通した部分音列を作る */
+  const notes = current.freqs.map(f => instrumentPartials(current.instrument, F_BASE * f));
+  const ampSum = Math.max(...notes.map(p => p.reduce((s,[,a])=>s+a, 0)));
   const peak = 0.5 / (current.freqs.length * ampSum);
-  for(const f of current.freqs){
-    const gain=audio.createGain();
-    gain.gain.setValueAtTime(0,t0);
-    gain.gain.linearRampToValueAtTime(peak,t0+attack);
-    if(tau){
-      gain.gain.setTargetAtTime(0,t0+attack,tau);
+  current.freqs.forEach((f, j) => {
+    for(const [ratio, amp] of notes[j]){
+      const hz = F_BASE * f * ratio;
+      const o = audio.createOscillator();
+      o.type = "sine"; o.frequency.value = hz;
+      const og = audio.createGain();
+      const level = peak * amp;
+      og.gain.setValueAtTime(0, t0);
+      og.gain.linearRampToValueAtTime(level, t0 + env.attack);
+      const tau = partialTau(inst, hz);  /* 高い部分音ほど速く減衰 */
+      if(tau != null){
+        og.gain.setTargetAtTime(0, t0 + env.attack, tau);
+      }else{
+        const rel = env.release || 0.25;
+        og.gain.setValueAtTime(level, t0 + dur - rel);
+        og.gain.linearRampToValueAtTime(0, t0 + dur);
+      }
+      o.connect(og); og.connect(audio.destination);
+      o.start(t0); o.stop(t0 + dur + 0.1);
+    }
+  });
+  /* ノイズ成分（息・弓・打撃）。指標計算には入れず試聴のみ */
+  if(inst.noise){
+    const [level, center, q, mode] = inst.noise;
+    if(!noiseBuffer){
+      noiseBuffer = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
+      const ch = noiseBuffer.getChannelData(0);
+      for(let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+    }
+    const src = audio.createBufferSource();
+    src.buffer = noiseBuffer; src.loop = true;
+    const bp = audio.createBiquadFilter();
+    bp.type = "bandpass"; bp.frequency.value = center; bp.Q.value = q;
+    const ng = audio.createGain();
+    const nLevel = level * 0.4 / Math.sqrt(current.freqs.length);
+    ng.gain.setValueAtTime(0, t0);
+    if(mode === "attack"){
+      ng.gain.linearRampToValueAtTime(nLevel, t0 + 0.005);
+      ng.gain.setTargetAtTime(0, t0 + 0.005, 0.06);
+      src.stop(t0 + 0.6);
     }else{
-      gain.gain.setValueAtTime(peak,t0+dur-0.8);
-      gain.gain.linearRampToValueAtTime(0,t0+dur);
+      ng.gain.linearRampToValueAtTime(nLevel, t0 + env.attack);
+      const rel = env.release || 0.25;
+      ng.gain.setValueAtTime(nLevel, t0 + dur - rel);
+      ng.gain.linearRampToValueAtTime(0, t0 + dur);
+      src.stop(t0 + dur + 0.1);
     }
-    gain.connect(audio.destination);
-    for(const [ratio, amp] of inst.partials){
-      const o=audio.createOscillator();
-      o.type="sine"; o.frequency.value=F_BASE*f*ratio;
-      const og=audio.createGain(); og.gain.value=amp;
-      o.connect(og); og.connect(gain);
-      o.start(t0); o.stop(t0+dur+0.1);
-    }
+    src.connect(bp); bp.connect(ng); ng.connect(audio.destination);
+    src.start(t0);
   }
 };
 refreshPresetMetrics();
